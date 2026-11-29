@@ -16,7 +16,7 @@ recall-cue: an automatic note the user does not see. These saved notes may fit t
 - A prompt must share at least two words with a note. A word that matches many notes counts for less.
 - Accents fold away and a shared stem counts, so "şarkı" matches "sarki" and "compaction" matches "compact".
 - Pasted text, code blocks, quoted lines (`>`) and HTML comments are left out of the match.
-- At most two notes go out per prompt, and each note once per session. `/clear` starts over.
+- At most two notes go out per prompt, and each note once per session; a note whose description changed can come again. `/clear` starts over.
 
 ## Extra folders
 
