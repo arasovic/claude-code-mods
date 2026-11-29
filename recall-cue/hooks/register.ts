@@ -86,8 +86,11 @@ export function rank(prompt: string, notes: Note[]) {
     .sort((a, b) => b.score - a.score)
 }
 
+// A hint's identity is the note's path and what the hint says of it, so a note revised at the same path is a new hint, once.
+export const version = (note: Note) => `${note.path}\n${note.about}`
+
 export const pick = (prompt: string, notes: Note[], skip: ReadonlySet<string>) =>
-  rank(prompt, notes).filter(r => r.count >= 2 && r.score >= MIN_SCORE && !skip.has(r.note.path)).slice(0, MAX_HINTS).map(r => r.note)
+  rank(prompt, notes).filter(r => r.count >= 2 && r.score >= MIN_SCORE && !skip.has(version(r.note))).slice(0, MAX_HINTS).map(r => r.note)
 
 export const hint = (notes: Note[]) => [
   'recall-cue: an automatic note the user does not see. These saved notes may fit this prompt. Read one before you act when its description fits, and skip it when it does not. If a note changes what you do, name it in one short line.',
@@ -157,7 +160,7 @@ export const register: Register = (on, options) => {
       // Hints are best effort: the prompt goes through either way.
     }
     if (picked.length === 0) return next(e)
-    for (const note of picked) hinted.add(note.path)
+    for (const note of picked) hinted.add(version(note))
     return next({ ...e, context: [...(e.context ?? []), hint(picked)] })
   })
 
