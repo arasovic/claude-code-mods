@@ -12,6 +12,9 @@ const MIN_SCORE = 1.2
 const USER_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 // The memory folder lookup stops after this many prompts find no auto-memory index, so a session with memory off stops paying for it.
 const MAX_MISSES = 3
+// A `!` shell command the desktop app sends as one prompt, in Claude Code's own markup, with its output after it. Only the command is
+// matched: the output names many things the command is not about.
+const SHELL = /^\s*<bash-input>([\s\S]*?)<\/bash-input>/
 
 // Turkish and English fold to one alphabet, so "şarkı" matches a file named "sarki" and "İstanbul" matches "istanbul".
 function fold(text: string) {
@@ -149,7 +152,7 @@ export const register: Register = (on, options) => {
     if (e.command || e.isMeta || !USER_ORIGINS.has(e.origin.kind)) return next(e)
     let picked: Note[] = []
     try {
-      picked = pick(e.text, await notes($, state), hinted)
+      picked = pick(SHELL.exec(e.text)?.[1] ?? e.text, await notes($, state), hinted)
     } catch {
       // Hints are best effort: the prompt goes through either way.
     }

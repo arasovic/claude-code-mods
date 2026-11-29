@@ -35,7 +35,7 @@ The option is empty by default, so only auto-memory is read. Folders are read wi
 ## Limits
 
 - It matches words, not meaning. A prompt that says the same thing in other words gets no hint. A prompt that shares two rare words with an unrelated note can get a wrong one; the model is told to skip it.
-- Only prompts you type get a hint: in the terminal, over Remote Control, in the desktop app and in `claude -p`. Slash commands, hidden prompts and other plugins' prompts get none.
+- Prompts you type get a hint, in the terminal, over Remote Control, in the desktop app and in `claude -p`, and so can a message the desktop app sends as a prompt, such as a session brief or a `!` shell command, which is matched without its output. Slash commands, hidden prompts and other plugins' prompts get none.
 - It makes no model calls. Each prompt lists the folders again, and reads again only the files that changed. It reads at most 2,000 files.
 - When auto-memory is off, it stops looking for the memory folder after three prompts.
 
