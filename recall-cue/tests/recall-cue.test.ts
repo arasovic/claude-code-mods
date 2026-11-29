@@ -68,6 +68,15 @@ test('commands, hidden prompts, other plugins and quoted words get no hint', asy
   expect(await submit('when should I water the tomatoes?')).toBeUndefined()
 })
 
+test('a shell command is matched without its output', async (...args) => {
+  const { submit } = setUp(...args)
+  const shell = (command: string, output: string) => `<bash-input>${command}</bash-input><bash-stdout>${output}</bash-stdout><bash-stderr></bash-stderr>`
+  expect(await submit(shell('ls ~/notes', 'reading list for the book club'), { kind: 'sdk' })).toBeUndefined()
+  // The output's words did not use up the note.
+  expect((await submit('reading list for the book club', { kind: 'sdk' }))?.[0]).toContain('book-club.md')
+  expect((await submit(shell('systemctl restart backup-job', 'done'), { kind: 'sdk' }))?.[0]).toContain('backup-job.md')
+})
+
 test('a prompt word weighs as much in a note that holds it only as a stem', () => {
   const note = (name: string, description: string) => ({ path: `/m/${name}.md`, rel: `${name}.md`, text: `---\ndescription: ${description}\n---\n` })
   const notes = build([note('timer', 'Session timer'), note('export', 'Session export'), note('sharing', 'Session sharing'), note('footer', 'SessionMode badge'), note('theme', 'Theme colors')])
