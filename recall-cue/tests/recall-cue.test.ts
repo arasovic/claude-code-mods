@@ -50,7 +50,7 @@ test('a prompt that fits a memory note hints it once per session', async ($, on)
   expect(lists).toContain(MEMORY)
   expect(reads).toContain(`${MEMORY}/book-club.md`)
   expect(first).toEqual([
-    `recall-cue: an automatic note the user does not see. These saved notes may fit this prompt. Read one before you act when its description fits, and skip it when it does not. If a note changes what you do, name it in one short line.\n- ${MEMORY}/book-club.md: Reading list and "meeting" dates for the book club`,
+    `recall-cue: an automatic note the user does not see. These saved notes may fit this prompt. Read one before you act when its description fits, and skip it when it does not. A note may be out of date: when it disagrees with the prompt, the prompt wins. If a note changes what you do, name it in one short line.\n- ${MEMORY}/book-club.md: Reading list and "meeting" dates for the book club`,
   ])
   const read = reads.length
   expect(await submit('any news on the reading list for the book club?')).toBeUndefined()

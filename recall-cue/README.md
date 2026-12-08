@@ -4,7 +4,7 @@ Reminds Claude of a saved note when your prompt is about it.
 
 ## What it does
 
-Before each prompt you send, recall-cue matches its words against your saved notes. When a note fits, it adds a short note to the prompt that only the model reads: the note's path and what it is about. The model reads the note when it fits and skips it when it does not.
+Before each prompt you send, recall-cue matches its words against your saved notes. When a note fits, it adds a short note to the prompt that only the model reads: the note's path and what it is about. The model reads the note when it fits and skips it when it does not, and is told that a note may be out of date and that your prompt wins when the two disagree.
 
 ```text
 recall-cue: an automatic note the user does not see. These saved notes may fit this prompt. ...
