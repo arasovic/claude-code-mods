@@ -93,7 +93,7 @@ export const pick = (prompt: string, notes: Note[], skip: ReadonlySet<string>) =
   rank(prompt, notes).filter(r => r.count >= 2 && r.score >= MIN_SCORE && !skip.has(version(r.note))).slice(0, MAX_HINTS).map(r => r.note)
 
 export const hint = (notes: Note[]) => [
-  'recall-cue: an automatic note the user does not see. These saved notes may fit this prompt. Read one before you act when its description fits, and skip it when it does not. If a note changes what you do, name it in one short line.',
+  'recall-cue: an automatic note the user does not see. These saved notes may fit this prompt. Read one before you act when its description fits, and skip it when it does not. A note may be out of date: when it disagrees with the prompt, the prompt wins. If a note changes what you do, name it in one short line.',
   ...notes.map(n => `- ${n.path}${n.about ? `: ${n.about}` : ''}`),
 ].join('\n')
 
