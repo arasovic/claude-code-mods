@@ -1,0 +1,32 @@
+{
+  "name": "quiet-ui",
+  "version": "0.1.0",
+  "description": "Hides Claude Code's own upsell and hint toasts in the terminal, and spinner tips that come from marketplaces or that Anthropic serves. Each is an option in /config",
+  "author": { "name": "Mehmet Aras", "url": "https://github.com/arasovic" },
+  "repository": "https://github.com/arasovic/claude-code-mods",
+  "license": "MIT",
+  "userConfig": {
+    "upsells": {
+      "type": "boolean",
+      "title": "Hide upsell toasts",
+      "description": "Decline the toasts that suggest a feature or a model to try. Terminal only.",
+      "required": false,
+      "default": true
+    },
+    "hints": {
+      "type": "boolean",
+      "title": "Hide hint toasts",
+      "description": "Decline the toasts that name a key or a command, and the notice that your issue closed. Terminal only.",
+      "required": false,
+      "default": true
+    },
+    "tips": {
+      "type": "string",
+      "title": "Spinner tips",
+      "description": "own: keep the tips built into Claude Code and your spinnerTipsOverride entries; drop tips from marketplaces and tips Anthropic serves. all: leave tips alone. Terminal only.",
+      "required": false,
+      "default": "own",
+      "options": ["own", "all"]
+    }
+  }
+}
