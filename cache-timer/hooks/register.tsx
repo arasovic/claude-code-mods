@@ -1,67 +1,67 @@
-import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
-
-type Ttl = '5m' | '1h'
-const TTL_MS: Record<Ttl, number> = { '5m': 300_000, '1h': 3_600_000 }
-const isTtl = (v: unknown): v is Ttl => v === '5m' || v === '1h'
-const isOn = (v: string | undefined) => ['1', 'true', 'yes', 'on'].includes((v ?? '').toLowerCase())
-
-type TtlInputs = { force5m: boolean; envTtl?: string; settingTtl?: unknown; enable1h: boolean; subscribed: boolean; overLimit: boolean }
-
-// The engine's own order as of 2.1.288; the mod API does not expose the TTL it picked.
-export function cacheTtl(o: TtlInputs): Ttl {
-  if (o.force5m) return '5m'
-  if (isTtl(o.envTtl)) return o.envTtl
-  if (isTtl(o.settingTtl)) return o.settingTtl
-  if (o.enable1h) return '1h'
-  return o.subscribed && !o.overLimit ? '1h' : '5m'
-}
-
-// ponytail: "over a limit" stands in for the engine's overage flag, which no mod can read.
-export function limitState(limits: readonly SessionRateLimit[]) {
-  const windows = limits.filter(l => l.kind === 'five_hour' || l.kind === 'seven_day')
-  return { subscribed: windows.length > 0, overLimit: windows.some(l => l.percentUsed >= 100) }
-}
+import type { EngineInterface, Register, SessionPromptCache } from 'claude-code'
 
 const tokens = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`)
 
-type Status = { tone: 'success' | 'warning' | 'error'; value: string; hint?: string }
+const TTL_MS = { '5m': 300_000, '1h': 3_600_000 }
 
-export function cacheStatus(now: number, requestAt: number | undefined, ttl: Ttl, context: number): Status | undefined {
-  if (requestAt === undefined) return undefined
-  const left = requestAt + TTL_MS[ttl] - now
-  if (left <= 0) return { tone: 'error', value: 'cold', hint: `next message re-writes ${tokens(context)} tokens` }
-  const secs = Math.ceil(left / 1000)
-  const value = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
-  return left <= TTL_MS[ttl] / 5 ? { tone: 'warning', value, hint: 'send soon' } : { tone: 'success', value }
+// Typed at the terminal, over Remote Control, or in an SDK host such as the desktop app.
+const USER_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
+
+const MISS_LABELS: Readonly<Record<string, string>> = {
+  system_prompt_changed: 'system prompt changed',
+  tools_changed: 'tools changed',
+  model_changed: 'model changed',
+  fast_mode_changed: 'fast mode changed',
+  cache_scope_or_ttl_changed: 'cache lifetime changed',
+  betas_changed: 'API features changed',
+  effort_changed: 'effort changed',
+  thinking_mode_changed: 'thinking changed',
+  thinking_display_changed: 'thinking display changed',
+  auto_mode_changed: 'auto mode changed',
+  overage_changed: 'extra usage changed',
+  extra_body_changed: 'request options changed',
+  defer_loading_changed: 'tool loading changed',
+  messages_rewritten: 'conversation rewritten',
+  ttl_expired_5m: 'expired (5 min)',
+  ttl_expired_1h: 'expired (1 h)',
+  likely_server_side: 'likely server side',
 }
 
-const inputs: TtlInputs = { force5m: false, enable1h: false, subscribed: false, overLimit: false }
-let requestAt: number | undefined
-let context = 0
+export function missCauses(causes: readonly string[] | undefined): string | undefined {
+  const names = (causes ?? []).filter(c => c !== 'unknown').map(c => MISS_LABELS[c] ?? c.replaceAll('_', ' '))
+  return names.length > 0 ? names.join(', ') : undefined
+}
+
+type Status = { tone: 'success' | 'warning' | 'error'; value: string; hint?: string; missed?: string }
+
+export function cacheStatus(now: number, cache: SessionPromptCache | undefined, missed?: string): Status | undefined {
+  if (cache === undefined) return undefined
+  const left = cache.expiresAt === undefined ? 0 : cache.expiresAt - now
+  if (!cache.isWarm || left <= 0) {
+    const hint = cache.recacheTokens === undefined ? undefined : `next message re-writes ${tokens(cache.recacheTokens)} tokens`
+    return { tone: 'error', value: 'cold', hint, missed }
+  }
+  const secs = Math.ceil(left / 1000)
+  const value = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`
+  return left <= TTL_MS[cache.ttl] / 5 ? { tone: 'warning', value, hint: 'send soon', missed } : { tone: 'success', value, missed }
+}
+
+// The engine moves the expiry with every request, so this is a reading and the clock does the counting.
+let snapshot: SessionPromptCache | undefined
+let missed: string | undefined
 let shown: Status | undefined
-const LIMITS = 'limits'
 
 async function tick($: EngineInterface) {
-  const status = cacheStatus(await $.clock.now(), requestAt, cacheTtl(inputs), context)
+  const status = cacheStatus(await $.clock.now(), snapshot, missed)
   if (JSON.stringify(status) !== JSON.stringify(shown)) {
     shown = status
     $.ui.invalidate('ui.render')
   }
 }
 
-async function start($: EngineInterface) {
-  inputs.force5m = isOn(await $.env.get('FORCE_PROMPT_CACHING_5M'))
-  inputs.envTtl = await $.env.get('CLAUDE_CODE_PROMPT_CACHE_TTL')
-  inputs.enable1h = isOn(await $.env.get('ENABLE_PROMPT_CACHING_1H'))
-  inputs.settingTtl = (await $.settings.read()).promptCacheTtl
-  // The last session's limits, so the first reply after a start or reload shows the right lifetime.
-  Object.assign(inputs, await $.store.get(LIMITS))
-  // A timer started inside a turn.step dispatch dies with it; session.start's runs until the module reloads.
-  $.clock.every(1000, () => void tick($))
-}
-
 async function forget($: EngineInterface) {
-  requestAt = undefined
+  snapshot = undefined
+  missed = undefined
   await tick($)
 }
 
@@ -69,24 +69,31 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     // A subagent's requests carry their own prefix; only the main thread's keep its cache alive.
     if (e.agentId !== undefined) return yield* next(e)
-    // The cache entry is refreshed when the request is served, so the clock starts before the reply streams.
-    const at = await $.clock.now()
+    const before = snapshot
     const result = yield* next(e)
+    const cache = (await $.session.usage()).promptCache
+    if (cache !== undefined) snapshot = cache
     const usage = result.usage
-    if (usage) {
-      requestAt = at
-      context = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens + usage.output_tokens
+    // lastMissCauses names the latest miss, which may be older than this request, so the request's own usage decides:
+    // it wrote more than it read, and either read nothing or its causes differ from the snapshot before it.
+    // A request with nothing cached before it, the first of a session for one, has nothing to miss.
+    if (usage && before?.expiresAt !== undefined && usage.cache_creation_input_tokens > usage.cache_read_input_tokens) {
+      const hasNewCauses = JSON.stringify(cache?.lastMissCauses) !== JSON.stringify(before.lastMissCauses)
+      if (usage.cache_read_input_tokens === 0 || hasNewCauses) missed = missCauses(cache?.lastMissCauses)
     }
     return result
   })
 
+  // A miss shows until the person sends their next prompt. A prompt they did not type, such as a task notification, leaves it.
+  // It clears before next(e), which resolves once the turn has started: clearing after could drop a miss that turn set.
+  on('prompt.submit', async ($, e, next) => {
+    if (!e.isMeta && USER_ORIGINS.has(e.origin.kind)) missed = undefined
+    return next(e)
+  })
+
   on('session.measure', async ($, e, next) => {
-    // Empty limits mean "no subscription" only once a response has reported its tokens; before that, "no reading yet".
-    if (e.rateLimits.length > 0 || e.context.tokens !== undefined) {
-      const limits = limitState(e.rateLimits)
-      Object.assign(inputs, limits)
-      await $.store.set(LIMITS, limits)
-    }
+    // Only a main-thread response starts the line, so a measurement after a clear or a compaction cannot bring it back.
+    if (snapshot !== undefined && e.changed.includes('promptCache') && e.promptCache !== undefined) snapshot = e.promptCache
     return next(e)
   })
 
@@ -105,12 +112,14 @@ export const register: Register = (on, options) => {
             {shown.value}
           </Text>
           {shown.hint !== undefined && <Text dimColor>{` · ${shown.hint}`}</Text>}
+          {shown.missed !== undefined && <Text dimColor>{` · missed: ${shown.missed}`}</Text>}
         </Text>
       </Box>
     )
   })
 
-  on('session.start', async ($, e, next) => (await start($), next(e)))
+  // A timer started inside a turn.step dispatch dies with it; session.start's runs until the module reloads.
+  on('session.start', async ($, e, next) => ($.clock.every(1000, () => void tick($)), next(e)))
 
   // After /clear, /resume or a compaction the next request writes a new prefix whatever the clock says.
   on('session.end', async ($, e, next) => (await forget($), next(e)))

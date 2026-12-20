@@ -1,6 +1,6 @@
 # cache-timer
 
-Counts down to when the prompt cache expires, so you can send your next message while it is still warm.
+Counts down to when the prompt cache expires, so you can send your next message while it is still warm. After a cache miss, it says why.
 
 ![cache-timer's band above the prompt](../docs/cache-timer.png)
 
@@ -16,19 +16,27 @@ How long the cache lives depends on how you use Claude Code:
 | A Claude subscription, within its limits | 1 hour | No money; the re-write likely counts toward your 5-hour and 7-day windows |
 | A Claude subscription past its limits (extra usage) | 5 minutes | Money, as with an API key |
 
+The mod does not work out the lifetime. It reads the expiry from Claude Code, so the timer follows the lifetime Claude Code uses.
+
 So the timer helps most on 5 minutes, where a coffee break is enough to lose the cache. On a subscription it matters after long breaks, and for big contexts that eat into your limits.
 
 ## What it shows
 
-A line just above the prompt, counting from the last request of the main conversation. It sits apart from the status lines under the prompt, so its tick every second does not shuffle them:
+A line just above the prompt, counting down to the expiry Claude Code reports for the main conversation. It sits apart from the status lines under the prompt, so its tick every second does not shuffle them:
 
 - `● cache 54:12`, green dot: the cache is warm.
-- `● cache 0:48 · send soon`, yellow dot: a fifth of its life or less is left.
-- `● cache cold · next message re-writes 182k tokens`, red dot: it has expired; the number is how much the next message caches again.
+- `● cache 0:48 · send soon`, yellow dot: a fifth of its lifetime or less is left.
+- `● cache cold · next message re-writes 182k tokens`, red dot: it has expired; the number is how much the next message caches again. When Claude Code gives no number, the line reads `● cache cold`.
 
 The dot takes its color from your theme.
 
-Subagent requests do not count; they do not keep the main conversation's cache alive. The line clears after `/clear` and after the main conversation is compacted, since the next message writes a new cache either way. This covers `/compact`, the automatic compaction when the context fills, and the one Claude Code runs while the session is idle. A subagent's compaction, a skipped one, or a summary prepared ahead of time leaves it running.
+When a request misses the cache, the line also says why. It stays until you send your next prompt; a later miss replaces it:
+
+- `● cache 4:59 · missed: expired (5 min)`
+
+Claude Code names the likely cause: `system prompt changed`, `tools changed`, `model changed`, `conversation rewritten`, `expired (1 h)` and so on. Several causes are joined with commas. When Claude Code cannot tell the cause, the line adds nothing. A request counts as a miss when it wrote more tokens to the cache than it read, and either it read none or Claude Code names other causes than before it. So a miss that still read the start of the prompt from the cache, such as after a system prompt change, shows too.
+
+Subagent requests do not count; they do not keep the main conversation's cache alive. The line clears after `/clear` and after the main conversation is compacted, since the next message writes a new cache either way. It stays empty until the next reply of the main conversation. This covers `/compact`, the automatic compaction when the context fills, and the one Claude Code runs while the session is idle. A subagent's compaction, a skipped one, or a summary prepared ahead of time leaves it running.
 
 ## Stop the skipped-hook notice
 
@@ -38,10 +46,10 @@ On other setups, leave it off. With it on, a compaction while the session is idl
 
 ## Limits
 
-- Claude Code does not tell mods which lifetime it picked. The mod follows the engine's own order: `FORCE_PROMPT_CACHING_5M`, then `CLAUDE_CODE_PROMPT_CACHE_TTL`, then the `promptCacheTtl` setting, then `ENABLE_PROMPT_CACHING_1H`, then 1 hour on a subscription within its limits and 5 minutes otherwise. It remembers your limits from the last reading, so a new session starts with the right lifetime; on the very first run it assumes 5 minutes until the first reply reports them. After you switch between a subscription and an API key, the first reply can show the old lifetime for a moment.
-- "Past its limits" is read as a 5-hour or 7-day window at 100%. The engine's own flag for extra usage is not visible to mods.
+- The mod needs Claude Code 2.1.333 or later. Older builds do not report the cache, so the line stays empty.
 - Some accounts have a server-side feature that renews the cache while you are away. When it is on, the cache lives longer than the timer shows. A mod cannot see whether it is on.
-- Switching models with `/model` drops the cache; the timer does not know until the next reply.
+- The missed cause is Claude Code's best guess. The first request after a start, `/clear` or a compaction writes a new cache, so it shows no cause.
+- Two misses in a row with the same causes show only the first, when the second still read some of the cache.
 - After `claude --resume` the line stays empty until the first reply.
 - Claude Code's built-in "Security default" plugin runs before the mod on Team and Enterprise plans and on a machine with managed settings. Then only `/compact` clears the line at once. After an automatic compaction the next request restarts the count anyway. A compaction while the session is idle, or one a plugin runs in the terminal, can leave the old count until your next message.
 
