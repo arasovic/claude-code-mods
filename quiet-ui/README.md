@@ -44,6 +44,7 @@ Two things have a Claude Code setting, so quiet-ui leaves them alone:
 ## Limits
 
 - A toast that is already on screen when the mod loads stays until it times out.
+- Some notices do not go through the hook that Claude Code gives mods, so they still show. One is the note that appears when you type `ultrareview` in the prompt.
 
 ## Install
 
