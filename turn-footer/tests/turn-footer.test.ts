@@ -1,4 +1,6 @@
+import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
 
 import { clock, summary, tokens } from '../hooks/register'
 
@@ -28,4 +30,95 @@ test('the summary line is indented by padding, which every surface draws two cel
   await ui.unmount()
   expect(pad?.text).toContain('1 tool')
   expect(texts.some(t => /^ +$/.test(t))).toBe(false)
+})
+
+type Stats = { tools: number; failed: number; requests: number; agents: string[]; input: number; cached: number; output: number }
+const NONE: Stats = { tools: 0, failed: 0, requests: 0, agents: [], input: 0, cached: 0, output: 0 }
+const TYPICAL: Stats = { ...NONE, tools: 12, requests: 5, input: 82_400, cached: 79_100, output: 4_000 }
+const BUSY: Stats = { tools: 3, failed: 1, requests: 2, agents: ['a1'], input: 10_000, cached: 1_000, output: 500 }
+const FULL: Stats = { tools: 12, failed: 2, requests: 5, agents: ['a1', 'a2'], input: 82_400, cached: 79_100, output: 4_000 }
+
+// The plugin's stored stats: the running turn's, and the turns that finished, oldest first.
+const shelf = (on: On) => {
+  const held = { live: NONE, done: [] as Stats[] }
+  on('state.get', { plugin: 'turn-footer', key: 'live' }, async () => ({ value: { value: held.live, version: 1 } }))
+  on('state.get', { plugin: 'turn-footer', key: 'done' }, async () => ({ value: { value: held.done.map((stats, i) => ({ durationMs: 1_000 * (i + 1), stats })), version: 1 } }))
+  return held
+}
+
+// The cell as a surface draws it: its parts (the dots between them left out), the width of each row, and whether the engine's own drawing stays.
+const draw = async ($: Engine, surface: 'terminal' | 'desktop', maxColumns: number, isWorking = false) => {
+  const ui = await $.ui.mount({ plugin: 'turn-footer', surface, component: 'BesidePrompt', props: { maxColumns, floatRows: 0, floatColumns: 0, isWorking, view: {} } })
+  const kept = await ui.keepsBeneath()
+  const parts = (await ui.findAll({ type: 'Text' })).filter(t => t.text !== '·')
+  const rows = (await ui.findAll({ type: 'Box' })).filter(b => /^\d$/.test(b.key ?? '')).map(b => b.props.width)
+  await ui.unmount()
+  return { kept, parts, texts: parts.map(t => t.text), rows }
+}
+
+test('the desktop draws the latest finished turn beside the message box, in the tones of the summary line', async ($, on) => {
+  // Every part, as small as it gets, so all six fit the cell's three rows.
+  const small: Stats = { tools: 1, failed: 1, requests: 1, agents: ['a1'], input: 1_000, cached: 50, output: 20 }
+  shelf(on).done = [TYPICAL, small]
+  const cell = await draw($, 'desktop', 40)
+  expect(cell.kept).toBe(false)
+  expect(cell.texts).toEqual(['1 tool', '1 failed', '1 agent', '1 request', '1.0k in  20 out', 'cache 5%'])
+  const tone = (text: string) => cell.parts.find(t => t.text === text)?.props.color
+  expect(tone('1 failed')).toBe('error')
+  expect(tone('cache 5%')).toBe('error')
+  expect(tone('1 tool')).toBeUndefined()
+})
+
+test('while a turn runs the cell shows its live stats, not the last finished turn', async ($, on) => {
+  const held = shelf(on)
+  held.done = [TYPICAL]
+  held.live = BUSY
+  const running = (await draw($, 'desktop', 40, true)).texts
+  expect(running).toContain('1 failed')
+  expect(running).not.toContain('12 tools')
+  expect((await draw($, 'desktop', 40)).texts).toContain('12 tools')
+})
+
+test('the cell stays out until a turn has stats', async ($, on) => {
+  shelf(on)
+  expect((await draw($, 'desktop', 40)).kept).toBe(true)
+  expect((await draw($, 'desktop', 40, true)).kept).toBe(true)
+})
+
+test('the terminal keeps its summary line and passes the site', async ($, on) => {
+  const held = shelf(on)
+  held.done = [TYPICAL]
+  held.live = BUSY
+  for (const isWorking of [false, true]) {
+    const cell = await draw($, 'terminal', 40, isWorking)
+    expect(cell.kept).toBe(true)
+    expect(cell.texts).toEqual([])
+  }
+})
+
+test('a narrow cell drops the lowest parts first and passes when nothing fits', async ($, on) => {
+  shelf(on).done = [FULL]
+  // At the cap the six parts need four rows: the agents go first, then the requests.
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['12 tools', '2 failed', '82.4k in  4.0k out', 'cache 96%'])
+  // Five parts fit this width but need five rows: the agents go first, then the requests.
+  expect((await draw($, 'desktop', 14)).texts).toEqual(['12 tools', '2 failed', 'cache 96%'])
+  // The requests, the tokens and the cache rate are wider than this cell, so the parts left take a row each.
+  expect((await draw($, 'desktop', 8)).texts).toEqual(['12 tools', '2 failed', '2 agents'])
+  for (const columns of [5, 0]) {
+    const cell = await draw($, 'desktop', columns)
+    expect(cell.kept).toBe(true)
+    expect(cell.texts).toEqual([])
+  }
+})
+
+test('the cell takes the same width for a short summary and a long one', async ($, on) => {
+  const held = shelf(on)
+  held.done = [{ ...NONE, tools: 1 }]
+  const short = await draw($, 'desktop', 60)
+  held.done = [BUSY]
+  const long = await draw($, 'desktop', 60)
+  expect(short.rows).toEqual([26])
+  expect(long.rows).toEqual([26, 26, 26])
+  // A cell with less room than the cap takes all of it, whatever the summary.
+  expect((await draw($, 'desktop', 20)).rows).toEqual([20, 20, 20])
 })
