@@ -1,9 +1,10 @@
 {
   "name": "change-ledger",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Lists the files this session edited in a pane (/changes), with line counts and who edited them, beside the git working tree",
   "author": { "name": "Mehmet Aras", "url": "https://github.com/arasovic" },
   "repository": "https://github.com/arasovic/claude-code-mods",
   "license": "MIT",
+  "network": { "hosts": [] },
   "types": "./types/index.d.ts"
 }
