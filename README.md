@@ -115,7 +115,7 @@ Small lines in the places you already look: above the prompt, under it, and unde
 
 ## Guards that work out of sight
 
-These draw little or nothing. They step in when something goes wrong, when a saved note fits, when a big commit had no review, when a subagent reports back, or when Claude Code itself would nudge you.
+These draw little or nothing. They step in when something goes wrong, when a saved note fits, when a big commit had no review, when a subagent reports back, when another session edited the same file, or when Claude Code itself would nudge you.
 
 <table>
   <tr>
@@ -171,6 +171,15 @@ Edited: /app/src/parser.ts</pre>
       <p><b>Fewer nudges from Claude Code itself.</b> Upsell and hint toasts that no setting turns off are declined before they show, and spinner tips from marketplaces and Anthropic's server are dropped. Terminal only.</p>
       <pre>upsells: on    hints: on    tips: own</pre>
     </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3><a href="clash-alert/README.md">clash‑alert</a></h3>
+      <p><b>Two sessions, one file.</b> When Claude is about to edit a file that another Claude Code session on this machine edited in the last hour, it is told to read the file again and keep those changes. A toast tells you.</p>
+      <pre>cart.ts was also edited 5 min ago in another
+session: Fix the login bug</pre>
+    </td>
+    <td width="50%"></td>
   </tr>
 </table>
 
