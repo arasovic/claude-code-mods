@@ -90,6 +90,11 @@
       "name": "agent-receipt",
       "source": "./agent-receipt",
       "description": "Adds a receipt to each subagent's report, recorded while its tools ran: the commands it ran and which failed, the files it edited, and a count of its other calls"
+    },
+    {
+      "name": "quiet-ui",
+      "source": "./quiet-ui",
+      "description": "Hides Claude Code's own upsell and hint toasts in the terminal, and spinner tips that come from marketplaces or that Anthropic serves. Each is an option in /config"
     }
   ]
 }
