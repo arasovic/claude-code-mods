@@ -85,6 +85,11 @@
       "name": "review-ping",
       "source": "./review-ping",
       "description": "Asks the model, out of the user's sight, to review a commit of 30 or more lines when no review ran since the commit before it"
+    },
+    {
+      "name": "agent-receipt",
+      "source": "./agent-receipt",
+      "description": "Adds a receipt to each subagent's report, recorded while its tools ran: the commands it ran and which failed, the files it edited, and a count of its other calls"
     }
   ]
 }

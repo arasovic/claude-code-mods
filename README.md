@@ -115,7 +115,7 @@ Small lines in the places you already look: above the prompt, under it, and unde
 
 ## Guards that work out of sight
 
-These draw little or nothing. They step in when something goes wrong, when a saved note fits, or when a big commit had no review.
+These draw little or nothing. They step in when something goes wrong, when a saved note fits, when a big commit had no review, or when a subagent reports back.
 
 <table>
   <tr>
@@ -155,6 +155,16 @@ use a purpose prefix such as fix/ or chore/.</pre>
       <p><b>Big commits get a review.</b> When Claude commits 30 or more lines and no review ran since the last commit, it is asked to review the commit. A toast tells you.</p>
       <pre>review-ping: commit 1a2b3c4 changed 35 lines
 with no review; Claude was asked to review it</pre>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3><a href="agent-receipt/README.md">agent‑receipt</a></h3>
+      <p><b>A subagent's report comes with a receipt.</b> Claude Code adds what the agent's tools did: the commands it ran and which failed, and the files it edited. The model can check a claim like "tests pass" against it.</p>
+      <pre>Commands: 2 run, 1 failed
+- ok: npm run build
+- failed: npm test
+Edited: /app/src/parser.ts</pre>
     </td>
   </tr>
 </table>
