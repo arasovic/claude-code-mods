@@ -1,0 +1,60 @@
+# clash-alert
+
+Tells Claude, and you, when another session edited the file Claude is about to edit.
+
+## What it does
+
+Several Claude Code sessions can work on one repo at once, and none of them knows what the others changed. clash-alert notes each file a session edits. When a session edits a file that another session on this machine edited in the last 60 minutes, Claude gets a note with the result of the edit, and a toast tells you.
+
+The note, which only Claude reads:
+
+```text
+clash-alert: another Claude Code session edited /app/src/cart.ts 5 min ago (its first prompt: "Fix the login bug"). Read the file again before you edit it, and keep that session's changes unless the user asks otherwise.
+```
+
+The toast:
+
+```text
+cart.ts was also edited 5 min ago in another session: Fix the login bug
+```
+
+- It covers Edit, Write and NotebookEdit, on the main thread and in subagents.
+- The note and the toast go out once for each edit of the other session. Your later edits of the file send nothing, until that session edits it again.
+- The note goes out even when your edit fails. A failed edit often means the file changed since Claude read it.
+- A call that was refused gets no note. The next try gets it.
+- Only successful edits are recorded. A failed or refused edit changed nothing.
+- A session is named by the first line of the first prompt you typed in it, cut to 40 characters, with credentials masked. Slash commands, `!` shell commands and prompts that tools, hooks or other sessions send do not count. Without a name, the note and the toast give the session's folder.
+
+## What it stores
+
+Each session writes one key, `session:<session id>`, in the mod's own store: a JSON file of this plugin's under your Claude Code configuration directory, which all your sessions share. The value holds the session's name, its folder, the time of its last edit, and the path and time of each file it edited in the last 60 minutes. Of your prompts it keeps only that name. It holds no file contents.
+
+A session writes only its own key and deletes it when it ends: on exit, on `/clear` and when you resume another session. Turning the mod off or reloading it does not end the session, so the key stays, and a reloaded mod reads it back: the name and the recent edits carry on. Any session deletes a key that has not changed for 24 hours.
+
+## Limits
+
+- Sessions on the same machine and under the same user only. The store is a local file.
+- Files match by path. One file reached through two paths, such as the same repo in two worktrees, counts as two files.
+- Only Edit, Write and NotebookEdit are seen. A `sed`, a formatter or `git checkout` that Claude runs in Bash is not.
+- A relative path is ignored.
+- A session that crashed keeps its key for up to 24 hours. Its edits warn for the first hour only.
+- The name is the first prompt, not a title. "continue" says little about a session.
+- When the store is busy and its lock times out, the mod skips quietly: that edit gets no warning, or is not recorded.
+- There is no option, status or command.
+
+## Install
+
+```sh
+claude plugin marketplace add arasovic/claude-code-mods
+claude plugin install clash-alert@claude-code-mods
+```
+
+Restart Claude Code.
+
+## Develop
+
+```sh
+claude plugin validate .
+claude plugin test .
+../typecheck.sh clash-alert
+```
