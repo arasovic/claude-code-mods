@@ -101,7 +101,7 @@ Small lines in the places you already look: above the prompt, under it, and unde
 
 ### [turn‑footer](turn-footer/README.md)
 
-**What each answer cost, in one line.** Tool calls, subagents, requests, tokens and cache hit rate under every answer, and the running tool with its clock in the spinner.
+**What each answer cost, in one line.** Tool calls, subagents, requests, tokens and cache hit rate under every answer (beside the message box in the desktop app), and the running tool with its clock in the spinner.
 
 <img src="docs/turn-footer.png" alt="A turn summary line under the Worked for line" width="554">
 

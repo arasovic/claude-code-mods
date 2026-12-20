@@ -14,7 +14,7 @@
     {
       "name": "turn-footer",
       "source": "./turn-footer",
-      "description": "Turns the line under each answer into a turn summary (tools, requests, tokens, cache hit) and shows the running tool in the spinner"
+      "description": "Turns the line under each answer into a turn summary (tools, requests, tokens, cache hit), draws it in a cell beside the message box in the desktop app, and shows the running tool in the spinner"
     },
     {
       "name": "change-ledger",
