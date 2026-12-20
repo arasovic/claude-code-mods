@@ -95,6 +95,11 @@
       "name": "quiet-ui",
       "source": "./quiet-ui",
       "description": "Hides Claude Code's own upsell and hint toasts in the terminal, and spinner tips that come from marketplaces or that Anthropic serves. Each is an option in /config"
+    },
+    {
+      "name": "clash-alert",
+      "source": "./clash-alert",
+      "description": "Warns the model, and shows a toast, when it is about to edit a file that another Claude Code session on this machine edited in the last 60 minutes"
     }
   ]
 }
