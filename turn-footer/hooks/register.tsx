@@ -21,18 +21,57 @@ export const tokens = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 // The summary's parts, each with a tone: failures and a cold cache stand out, the rest stays dim like the engine's line.
+// `rank` is what a narrow cell keeps: the lowest part goes first. Failures and the cache rate outlast the counts,
+// and the agent count, the least useful at a glance, goes before all of them.
+type Part = { t: string; c?: string; rank: number }
+
 export const summary = (s: FooterStats) => {
-  const parts: { t: string; c?: string }[] = []
-  if (s.tools) parts.push({ t: plural(s.tools, 'tool') })
-  if (s.failed) parts.push({ t: `${s.failed} failed`, c: 'error' })
-  if (s.agents.length) parts.push({ t: plural(s.agents.length, 'agent') })
-  if (s.requests) parts.push({ t: plural(s.requests, 'request') })
-  if (s.input || s.output) parts.push({ t: `${tokens(s.input)} in  ${tokens(s.output)} out` })
+  const parts: Part[] = []
+  if (s.tools) parts.push({ t: plural(s.tools, 'tool'), rank: 3 })
+  if (s.failed) parts.push({ t: `${s.failed} failed`, c: 'error', rank: 6 })
+  if (s.agents.length) parts.push({ t: plural(s.agents.length, 'agent'), rank: 1 })
+  if (s.requests) parts.push({ t: plural(s.requests, 'request'), rank: 2 })
+  if (s.input || s.output) parts.push({ t: `${tokens(s.input)} in  ${tokens(s.output)} out`, rank: 4 })
   if (s.input) {
     const hit = Math.round((s.cached / s.input) * 100)
-    parts.push({ t: `cache ${hit}%`, c: hit < 20 ? 'error' : hit < 50 ? 'warning' : undefined })
+    parts.push({ t: `cache ${hit}%`, c: hit < 20 ? 'error' : hit < 50 ? 'warning' : undefined, rank: 5 })
   }
   return parts
+}
+
+// The desktop cell draws at one width, so it does not jump from turn to turn, unless the room beside the message box is less.
+// 26 cells hold a typical turn in three rows: "12 tools · 5 requests", the tokens, the cache rate.
+const CELL_COLUMNS = 26
+const CELL_ROWS = 3
+// A dot with a blank each side.
+const SEPARATOR = 3
+
+const rowsOf = (parts: Part[], width: number) => {
+  const rows: Part[][] = []
+  let used = 0
+  for (const p of parts) {
+    const row = rows.at(-1)
+    if (row && used + SEPARATOR + p.t.length <= width) {
+      row.push(p)
+      used += SEPARATOR + p.t.length
+    } else {
+      rows.push([p])
+      used = p.t.length
+    }
+  }
+  return rows
+}
+
+// Packs the parts, in order, into at most CELL_ROWS rows of `width` cells, dropping the lowest rank until they fit.
+// What is left is empty when not one part fits.
+const pack = (parts: Part[], width: number) => {
+  let kept = parts.filter(p => p.t.length <= width)
+  for (;;) {
+    const rows = rowsOf(kept, width)
+    if (rows.length <= CELL_ROWS) return rows
+    const lowest = kept.reduce((a, b) => (b.rank < a.rank ? b : a))
+    kept = kept.filter(p => p !== lowest)
+  }
 }
 
 export const register: Register = on => {
@@ -110,6 +149,39 @@ export const register: Register = on => {
             ))}
           </Text>
         </Box>
+      </Box>
+    )
+  })
+
+  // The desktop never raises TurnDuration, so there the summary is a cell beside the message box. The terminal keeps its line.
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'desktop') return next(e)
+    const stats = e.props.isWorking ? await read($, live) : (await read($, done)).at(-1)?.stats
+    const width = Math.min(e.props.maxColumns, CELL_COLUMNS)
+    const rows = stats ? pack(summary(stats), width) : []
+    if (!rows.length) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    // Every row is as wide as the cell, so a short summary and a long one take the same room.
+    return (
+      <Box flexDirection="column" width={width} flexShrink={0}>
+        {rows.map((row, i) => (
+          <Box key={String(i)} width={width} flexShrink={0}>
+            {row.flatMap((p, j) => [
+              ...(j
+                ? [
+                    <Box key={`s${j}`} width={SEPARATOR} flexShrink={0} justifyContent="center">
+                      <Text dimColor>·</Text>
+                    </Box>,
+                  ]
+                : []),
+              <Box key={`p${j}`} flexShrink={0}>
+                <Text color={p.c} dimColor={p.c === undefined}>
+                  {p.t}
+                </Text>
+              </Box>,
+            ])}
+          </Box>
+        ))}
       </Box>
     )
   })
