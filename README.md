@@ -115,7 +115,7 @@ Small lines in the places you already look: above the prompt, under it, and unde
 
 ## Guards that work out of sight
 
-These draw little or nothing. They step in when something goes wrong, when a saved note fits, when a big commit had no review, or when a subagent reports back.
+These draw little or nothing. They step in when something goes wrong, when a saved note fits, when a big commit had no review, when a subagent reports back, or when Claude Code itself would nudge you.
 
 <table>
   <tr>
@@ -165,6 +165,11 @@ with no review; Claude was asked to review it</pre>
 - ok: npm run build
 - failed: npm test
 Edited: /app/src/parser.ts</pre>
+    </td>
+    <td width="50%" valign="top">
+      <h3><a href="quiet-ui/README.md">quiet‑ui</a></h3>
+      <p><b>Fewer nudges from Claude Code itself.</b> Upsell and hint toasts that no setting turns off are declined before they show, and spinner tips from marketplaces and Anthropic's server are dropped. Terminal only.</p>
+      <pre>upsells: on    hints: on    tips: own</pre>
     </td>
   </tr>
 </table>
