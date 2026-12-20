@@ -44,7 +44,7 @@
     {
       "name": "cache-timer",
       "source": "./cache-timer",
-      "description": "Counts down to when the prompt cache expires, so you can send the next message before the whole conversation has to be cached again"
+      "description": "Counts down to when the prompt cache expires, so you can send the next message before the whole conversation has to be cached again, and names the likely cause of a cache miss"
     },
     {
       "name": "search-meter",

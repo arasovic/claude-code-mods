@@ -95,7 +95,7 @@ Small lines in the places you already look: above the prompt, under it, and unde
 
 ### [cache‑timer](cache-timer/README.md)
 
-**Send your next message while the cache is still warm.** A countdown to when the prompt cache expires. Once it has, the line shows how many tokens the next message writes to the cache again.
+**Send your next message while the cache is still warm.** A countdown to when the prompt cache expires. Once it has, the line shows how many tokens the next message writes to the cache again, and after a miss it names the likely cause.
 
 <img src="docs/cache-timer.png" alt="cache-timer's band above the prompt">
 
