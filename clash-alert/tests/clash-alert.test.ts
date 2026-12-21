@@ -1,14 +1,15 @@
 import type { On, PromptOrigin, SessionEndReason } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { findClash, isStale, makeLabel, noteText, parseEntry, recentFiles, toastText, type Entry } from '../hooks/register'
+import { findClashes, isStale, makeLabel, noteText, parseEntry, recentFiles, toastText, type Entry } from '../hooks/register'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
 const NOW = Date.parse('2026-12-20T12:00:00Z')
 const CART = '/work/shop/src/cart.ts'
 const USER = '/work/shop/src/user.ts'
-const TAIL = "Read the file again before you edit it, and keep that session's changes unless the user asks otherwise."
+const TAIL = "Your edit went through. Read the file again, and if your edit removed any of that session's changes, put them back unless the user asks otherwise."
+const FAILED_TAIL = "Read the file again before you edit it, and keep that session's changes unless the user asks otherwise."
 
 const entry = (files: Record<string, number>, extra: Partial<Entry> = {}): Entry => ({
   label: 'Fix the login bug',
@@ -30,7 +31,7 @@ function setup($: Parameters<TestBody>[0], on: On, entries: Record<string, unkno
   const guard = (call: StoreCall, answer: () => unknown) => (locked.has(call) ? { deny: 'lock timeout' } : { value: answer() })
   on('store.keys', () => guard('keys', () => [...held.keys()]) as never)
   on('store.get', (_$, e) => (reads.push(e.key), guard('get', () => held.get(e.key))) as never)
-  on('store.set', (_$, e) => guard('set', () => void held.set(e.key, JSON.parse(JSON.stringify(e.value)))) as never)
+  on('store.set', (_$, e) => (s.duringSet?.(), guard('set', () => void held.set(e.key, JSON.parse(JSON.stringify(e.value))))) as never)
   on('store.delete', (_$, e) => guard('delete', () => void held.delete(e.key)) as never)
 
   const call = (tool: string, path: string, agentId?: string) =>
@@ -42,6 +43,8 @@ function setup($: Parameters<TestBody>[0], on: On, entries: Record<string, unkno
     reads,
     result: 'ok' as 'ok' | 'error' | 'deny',
     isRedactFailing: false,
+    // What another session does while this one writes its record.
+    duringSet: undefined as (() => void) | undefined,
     toasts: [] as string[],
     call,
     edit: (path: string) => call('Edit', path),
@@ -111,6 +114,32 @@ test('the same edit of another session warns once, and a newer edit of it warns 
   expect(toasts).toHaveLength(2)
 })
 
+test('when several sessions edited the file, one note names each of them, newest first', async ($, on) => {
+  const { edit, toasts, clock, held } = setup($, on, {
+    'session:b': entry({ [CART]: NOW - 10 * MIN }, { label: 'Rewrite the totals' }),
+    'session:c': entry({ [CART]: NOW - 2 * MIN }, { label: '' }),
+  })
+
+  expect((await edit(CART)).context).toEqual([
+    `clash-alert: another Claude Code session in shop edited ${CART} 2 min ago, and another Claude Code session edited it 10 min ago (its first prompt: "Rewrite the totals"). ${TAIL.replace("that session's", "those sessions'")}`,
+  ])
+  expect(toasts).toEqual(['cart.ts was also edited 2 min ago in another session: shop', 'cart.ts was also edited 10 min ago in another session: Rewrite the totals'])
+
+  // Both are reported now. A newer edit of one of them is reported alone.
+  await clock.advance(MIN)
+  expect((await edit(CART)).context).toBeUndefined()
+  held.set('session:b', entry({ [CART]: NOW + MIN }, { label: 'Rewrite the totals' }))
+  expect((await edit(CART)).context).toEqual([`clash-alert: another Claude Code session edited ${CART} just now (its first prompt: "Rewrite the totals"). ${TAIL}`])
+})
+
+test('an edit that another session records while this one is recorded still warns', async ($, on) => {
+  const s = setup($, on)
+  s.duringSet = () => s.held.set('session:other', entry({ [CART]: NOW }))
+
+  expect((await s.edit(CART)).context).toHaveLength(1)
+  expect(s.own()!.files).toEqual({ [CART]: NOW })
+})
+
 test("this session's own edits never warn, and only its own key is written", async ($, on) => {
   const other = entry({ [CART]: NOW - 5 * MIN })
   const { edit, own, clock, toasts, held } = setup($, on, { 'session:other': other })
@@ -149,7 +178,7 @@ test('a failed edit gets the note but is not recorded, and a refused call gets n
   s.result = 'error'
   const failed = await s.edit(CART)
   expect(failed.isError).toBe(true)
-  expect(failed.context).toHaveLength(1)
+  expect(failed.context).toEqual([`clash-alert: another Claude Code session edited ${CART} 5 min ago (its first prompt: "Fix the login bug"). ${FAILED_TAIL}`])
   expect(s.own()).toBeUndefined()
 
   s.result = 'deny'
@@ -261,6 +290,24 @@ test('the label is the first line of the first prompt the person typed, cut to 4
   expect(own()!.label).toBe('Refactor the checkout flow to use the n…')
 })
 
+test('the label skips the markup around what the person typed', async ($, on) => {
+  const { edit, submit, own, end } = setup($, on)
+  const label = async (text: string) => {
+    await submit(text, { kind: 'sdk' })
+    await edit(CART)
+    const found = own()!.label
+    await end()
+    return found
+  }
+
+  expect(await label('<pasted_content id="1">\nlog line\n</pasted_content id="1">\nFix the login bug')).toBe('Fix the login bug')
+  expect(await label('<!-- reply 1 -->\nFix the login bug')).toBe('Fix the login bug')
+  expect(await label('<task priority="high">\n  Fix the login bug\n</task>')).toBe('Fix the login bug')
+  expect(await label('<task>Fix the login bug</task>')).toBe('Fix the login bug')
+  expect(await label('Center the <Button> when 1 < 2')).toBe('Center the <Button> when 1 < 2')
+  expect(await label('<pasted_content>only a paste</pasted_content>')).toBe('')
+})
+
 test('the label is masked, and empty when masking fails', async ($, on) => {
   const s = setup($, on)
 
@@ -296,24 +343,26 @@ test('a write that times out still lets the warning through', async ($, on) => {
   expect(s.own()).toBeUndefined()
 })
 
-test('the clash is the newest edit of that file by another session inside the window', () => {
+test('the clashes are the edits of that file by other sessions inside the window, newest first', () => {
   const others = [
     { id: 'a', entry: entry({ [CART]: NOW - 30 * MIN }, { label: 'older' }) },
     { id: 'b', entry: entry({ [CART]: NOW - 3 * MIN }, { label: 'newer' }) },
     { id: 'c', entry: entry({ [USER]: NOW - MIN }) },
   ]
-  expect(findClash(others, CART, NOW)).toEqual({ id: 'b', path: CART, editedAt: NOW - 3 * MIN, label: 'newer', cwd: '/work/shop' })
-  expect(findClash(others, '/work/shop/none.ts', NOW)).toBeUndefined()
-  expect(findClash(others, CART, NOW + 58 * MIN)).toBeUndefined()
+  const newer = { id: 'b', path: CART, editedAt: NOW - 3 * MIN, label: 'newer', cwd: '/work/shop' }
+  expect(findClashes(others, CART, NOW)).toEqual([newer, { ...newer, id: 'a', editedAt: NOW - 30 * MIN, label: 'older' }])
+  expect(findClashes(others, CART, NOW + 31 * MIN)).toEqual([newer])
+  expect(findClashes(others, '/work/shop/none.ts', NOW)).toEqual([])
+  expect(findClashes(others, CART, NOW + 58 * MIN)).toEqual([])
 })
 
 test('the note and the toast name a session by its folder when it has no label, and say "just now" under a minute', () => {
   const clash = { id: 'b', path: CART, editedAt: NOW - 90_000, label: '', cwd: '/work/shop' }
-  expect(noteText(clash, NOW)).toBe(`clash-alert: another Claude Code session in shop edited ${CART} 1 min ago. ${TAIL}`)
+  expect(noteText([clash], NOW, false)).toBe(`clash-alert: another Claude Code session in shop edited ${CART} 1 min ago. ${TAIL}`)
   expect(toastText(clash, NOW)).toBe('cart.ts was also edited 1 min ago in another session: shop')
 
   const bare = { ...clash, cwd: '', editedAt: NOW - 10_000 }
-  expect(noteText(bare, NOW)).toBe(`clash-alert: another Claude Code session edited ${CART} just now. ${TAIL}`)
+  expect(noteText([bare], NOW, false)).toBe(`clash-alert: another Claude Code session edited ${CART} just now. ${TAIL}`)
   expect(toastText(bare, NOW)).toBe('cart.ts was also edited just now in another session')
 })
 

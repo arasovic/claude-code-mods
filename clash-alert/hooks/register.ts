@@ -37,25 +37,32 @@ export const isStale = (entry: Entry, now: number) => now - entry.at > STALE_MS
 export const recentFiles = (files: Record<string, number>, now: number) =>
   Object.fromEntries(Object.entries(files).filter(([, editedAt]) => typeof editedAt === 'number' && now - editedAt <= WINDOW_MS))
 
-// The newest edit of `path` by another session within the window.
-export function findClash(others: readonly Other[], path: string, now: number): Clash | undefined {
-  let found: Clash | undefined
+// Each other session's edit of `path` within the window, newest first.
+export function findClashes(others: readonly Other[], path: string, now: number): Clash[] {
+  const found: Clash[] = []
   for (const { id, entry } of others) {
     const editedAt = entry.files[path]
-    if (typeof editedAt !== 'number' || now - editedAt > WINDOW_MS) continue
-    if (!found || editedAt > found.editedAt) found = { id, path, editedAt, label: entry.label, cwd: entry.cwd }
+    if (typeof editedAt === 'number' && now - editedAt <= WINDOW_MS) found.push({ id, path, editedAt, label: entry.label, cwd: entry.cwd })
   }
-  return found
+  return found.sort((a, b) => b.editedAt - a.editedAt)
 }
 
 const lastName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? ''
 const ago = (ms: number) => (ms < 60_000 ? 'just now' : `${Math.floor(ms / 60_000)} min ago`)
 
-export function noteText(c: Clash, now: number) {
-  const folder = lastName(c.cwd)
-  const who = c.label ? 'another Claude Code session' : `another Claude Code session${folder ? ` in ${folder}` : ''}`
-  const prompt = c.label ? ` (its first prompt: "${c.label}")` : ''
-  return `clash-alert: ${who} edited ${c.path} ${ago(now - c.editedAt)}${prompt}. Read the file again before you edit it, and keep that session's changes unless the user asks otherwise.`
+// The note arrives with the result of the edit, so a successful edit is already in the file.
+export function noteText(clashes: readonly Clash[], now: number, isFailed: boolean) {
+  const edits = clashes.map((c, i) => {
+    const folder = lastName(c.cwd)
+    const who = c.label ? 'another Claude Code session' : `another Claude Code session${folder ? ` in ${folder}` : ''}`
+    const prompt = c.label ? ` (its first prompt: "${c.label}")` : ''
+    return `${who} edited ${i === 0 ? c.path : 'it'} ${ago(now - c.editedAt)}${prompt}`
+  })
+  const changes = clashes.length > 1 ? "those sessions' changes" : "that session's changes"
+  const advice = isFailed
+    ? `Read the file again before you edit it, and keep ${changes} unless the user asks otherwise.`
+    : `Your edit went through. Read the file again, and if your edit removed any of ${changes}, put them back unless the user asks otherwise.`
+  return `clash-alert: ${edits.join(', and ')}. ${advice}`
 }
 
 export function toastText(c: Clash, now: number) {
@@ -71,7 +78,11 @@ export async function makeLabel(line: string, redact: (text: string) => Promise<
   return chars.length > MAX_LABEL ? `${chars.slice(0, MAX_LABEL - 1).join('')}…` : masked
 }
 
-const firstLine = (text: string) => text.split('\n').map(line => line.trim()).find(Boolean) ?? ''
+// Pasted blocks and comments, such as the desktop's "<!-- reply 1 -->", are markup the app adds.
+const ADDED = /<pasted_content\b[\s\S]*?<\/pasted_content[^>]*>|<!--[\s\S]*?-->/g
+// The tags a line opens with, and the closing ones it ends with.
+const OUTER_TAGS = /^(?:\s*<\/?[a-z][^>]*>)+|(?:<\/[a-z][^>]*>\s*)+$/gi
+const firstLine = (text: string) => text.replace(ADDED, '\n').split('\n').map(line => line.replace(OUTER_TAGS, '').trim()).find(Boolean) ?? ''
 
 const isTyped = (e: PromptSubmitInput) => !e.command && !e.isMeta && USER_ORIGINS.has(e.origin.kind) && !SHELL.test(e.text)
 
@@ -145,19 +156,21 @@ export const register: Register = on => {
     if (path === undefined || r.deny !== undefined) return r
     try {
       const [now, id] = await Promise.all([$.clock.now(), $.session.id()])
-      const clash = findClash(await readOthers($, id, now).catch(() => []), path, now)
-
+      // The own record goes first. Of two sessions that edit at the same moment, the one that reads last then sees the other's.
       if (!r.isError) {
         await seeded($, state)
         await record($, state, id, path, now).catch(() => undefined)
       }
 
-      if (!clash) return r
-      const warning = `${clash.id}\n${path}\n${clash.editedAt}`
-      if (state.warned.has(warning)) return r
-      state.warned.add(warning)
-      $.ui.toast(toastText(clash, now), { timeoutMs: TOAST_MS })
-      return { ...r, context: [...(r.context ?? []), noteText(clash, now)] }
+      const warning = (c: Clash) => `${c.id}\n${path}\n${c.editedAt}`
+      const others = await readOthers($, id, now).catch(() => [])
+      const clashes = findClashes(others, path, now).filter(c => !state.warned.has(warning(c)))
+      if (clashes.length === 0) return r
+      for (const clash of clashes) {
+        state.warned.add(warning(clash))
+        $.ui.toast(toastText(clash, now), { timeoutMs: TOAST_MS })
+      }
+      return { ...r, context: [...(r.context ?? []), noteText(clashes, now, r.isError === true)] }
     } catch {
       // A failing store or clock must not break the edit.
       return r

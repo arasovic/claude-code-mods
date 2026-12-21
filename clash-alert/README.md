@@ -1,6 +1,6 @@
 # clash-alert
 
-Tells Claude, and you, when another session edited the file Claude is about to edit.
+Tells Claude, and you, when Claude edits a file that another session edited in the last hour.
 
 ## What it does
 
@@ -9,7 +9,7 @@ Several Claude Code sessions can work on one repo at once, and none of them know
 The note, which only Claude reads:
 
 ```text
-clash-alert: another Claude Code session edited /app/src/cart.ts 5 min ago (its first prompt: "Fix the login bug"). Read the file again before you edit it, and keep that session's changes unless the user asks otherwise.
+clash-alert: another Claude Code session edited /app/src/cart.ts 5 min ago (its first prompt: "Fix the login bug"). Your edit went through. Read the file again, and if your edit removed any of that session's changes, put them back unless the user asks otherwise.
 ```
 
 The toast:
@@ -19,11 +19,11 @@ cart.ts was also edited 5 min ago in another session: Fix the login bug
 ```
 
 - It covers Edit, Write and NotebookEdit, on the main thread and in subagents.
-- The note and the toast go out once for each edit of the other session. Your later edits of the file send nothing, until that session edits it again.
-- The note goes out even when your edit fails. A failed edit often means the file changed since Claude read it.
+- The note and the toast go out once for each edit of the other session. Your later edits of the file send nothing, until that session edits it again. When several sessions edited the file, one note names them all, and each gets a toast.
+- The note goes out even when your edit fails. A failed edit often means the file changed since Claude read it, so this note asks Claude to read the file again before it edits.
 - A call that was refused gets no note. The next try gets it.
 - Only successful edits are recorded. A failed or refused edit changed nothing.
-- A session is named by the first line of the first prompt you typed in it, cut to 40 characters, with credentials masked. Slash commands, `!` shell commands and prompts that tools, hooks or other sessions send do not count. Without a name, the note and the toast give the session's folder.
+- A session is named by the first line of the first prompt you typed in it, cut to 40 characters, with credentials masked. Pasted blocks and the tags around the text are left out. Slash commands, `!` shell commands and prompts that tools, hooks or other sessions send do not count. Without a name, the note and the toast give the session's folder.
 
 ## What it stores
 
@@ -39,6 +39,7 @@ A session writes only its own key and deletes it when it ends: on exit, on `/cle
 - A relative path is ignored.
 - A session that crashed keeps its key for up to 24 hours. Its edits warn for the first hour only.
 - The name is the first prompt, not a title. "continue" says little about a session.
+- Masking knows common key and token formats only. A plain password in a sentence, such as "my password is …", stays in the name when it falls in the first 40 characters. The name is then in the store, and other sessions show it.
 - When the store is busy and its lock times out, the mod skips quietly: that edit gets no warning, or is not recorded.
 - There is no option, status or command.
 

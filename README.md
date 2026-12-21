@@ -175,7 +175,7 @@ Edited: /app/src/parser.ts</pre>
   <tr>
     <td width="50%" valign="top">
       <h3><a href="clash-alert/README.md">clash‑alert</a></h3>
-      <p><b>Two sessions, one file.</b> When Claude is about to edit a file that another Claude Code session on this machine edited in the last hour, it is told to read the file again and keep those changes. A toast tells you.</p>
+      <p><b>Two sessions, one file.</b> When Claude edits a file that another Claude Code session on this machine edited in the last hour, it is told to read the file again and keep those changes. A toast tells you.</p>
       <pre>cart.ts was also edited 5 min ago in another
 session: Fix the login bug</pre>
     </td>
