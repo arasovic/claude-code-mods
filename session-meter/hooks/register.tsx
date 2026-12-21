@@ -36,6 +36,7 @@ export const readOptions = (options: Readonly<Record<string, unknown>>) => {
 // The same commit check as review-ping, copied: a mod must work without the others, and mods cannot import each other.
 const COMMIT = /\bgit\b[^;&|\n]*\bcommit\b/
 // git commit prints "[main abc1234] message"; a root commit or a detached HEAD puts more words before the hash.
+// `git commit -q` prints nothing, so a commit without this line is told by a moved HEAD instead.
 const COMMITTED = /^\[[^\]\n]* [0-9a-f]{7,40}\] /m
 
 // Reads right alone and beside another mod's note on the same commit, such as a request to review it. It leaves the
@@ -95,7 +96,8 @@ export const elapsed = (ms: number) => {
 
 const resetsIn = (resetsAt: string | undefined, now: number) => (resetsAt ? Date.parse(resetsAt) - now : 0)
 
-export const note = (r: MeterReading, fresh: readonly Level[], now: number, action: ContextAction = 'suggest') => {
+// inTurn: the note rides on a tool result in the middle of the model's work, whose next natural break is the end of the turn.
+export const note = (r: MeterReading, fresh: readonly Level[], now: number, action: ContextAction = 'suggest', inTurn = false) => {
   const kinds = [...new Set(fresh.map(l => l.kind))]
   const lines = kinds.map(kind => {
     const pct = Math.round(valueOf(r, kind) ?? 0)
@@ -104,6 +106,8 @@ export const note = (r: MeterReading, fresh: readonly Level[], now: number, acti
       return `- The 5-hour usage window is at ${pct}% (resets in ${resets}). Tell the user in one short line. Do not stop or slow down: the session continues automatically at the usage limit, so hitting it only pauses work until the reset.`
     if (kind === 'seven_day')
       return `- The 7-day usage window is at ${pct}% (resets in ${resets}). Warn the user clearly: if it runs out, work stops and does NOT resume on its own when the reset is over 24 hours away. Before starting any large new task, ask the user whether to proceed.`
+    if (action !== 'suggest' && inTurn)
+      return `- The context window is ${pct}% full. Before you end this turn, call the ${RESET} tool yourself, without asking the user. First finish the steps the user asked for in this turn.`
     if (action !== 'suggest')
       return `- The context window is ${pct}% full. At the next natural break, call the ${RESET} tool yourself, as its description says. Do not ask the user first.`
     return `- The context window is ${pct}% full. From now on, when a request starts new work: if it continues the current work, suggest /compact at a natural break; if it is unrelated and needs nothing from this conversation, suggest a fresh session (/clear or a new terminal); if it is new but needs a few facts from here, suggest a short handoff and then a fresh session. If the current request already starts new work, apply this now. Suggest it once; the user decides.`
@@ -321,6 +325,60 @@ const agentLabel = async ($: EngineInterface, id: string | undefined) => {
   return type ?? 'fork'
 }
 
+// HEAD's hash; '' when the repository has no commit yet (git exits 1); undefined when git cannot say.
+const readHead = async ($: EngineInterface, root: string) => {
+  const r = await $.process.run(['git', 'rev-parse', '--verify', '-q', 'HEAD'], { cwd: root }).catch(() => undefined)
+  return r === undefined ? undefined : r.exitCode === 0 ? r.stdout.trim() : r.exitCode === 1 ? '' : undefined
+}
+
+// The session repository and its HEAD before a command that may commit; undefined with no repository or no answer.
+const headOfRepo = async ($: EngineInterface) => {
+  const repo = await $.session.repo().catch(() => null)
+  const head = repo ? await readHead($, repo.root) : undefined
+  return repo && head !== undefined ? { root: repo.root, head } : undefined
+}
+
+// A HEAD that moved to a commit is a commit made in the session repository, a root commit included.
+const hasHeadMoved = async ($: EngineInterface, before: { root: string; head: string } | undefined) => {
+  const head = before && (await readHead($, before.root))
+  return head !== undefined && head !== '' && head !== before?.head
+}
+
+// What a main-thread tool result carries besides the tool's own output: the commit nudge, or else the context note
+// for a threshold crossed inside this turn. One text at most, so the two never stack. The nudge wins, as it already
+// tells the model to call the tool.
+type AfterCall = { isCommit: boolean; before: Awaited<ReturnType<typeof headOfRepo>>; output: unknown; contextAt: number; thresholds: ReturnType<typeof levels>; live: ContextAction }
+const textAfterCall = async ($: EngineInterface, { isCommit, before, output, contextAt, thresholds, live }: AfterCall) => {
+  const stdout = (output as { stdout?: unknown } | null)?.stdout
+  const hasCommitted = isCommit && ((typeof stdout === 'string' && COMMITTED.test(stdout)) || (await hasHeadMoved($, before)))
+  // A level that fired stays quiet until it re-arms, so most calls end here without a measure.
+  const contextId = `context:${contextAt}`
+  const isArmed = !(await read($, fired)).includes(contextId)
+  if (!hasCommitted && (!isArmed || (await read($, pending)))) return
+  // session.measure runs after a turn, not a step, so the stored reading is from before this turn. The summary
+  // breakdown is the figure prompt.submit and the tool compare with contextAt; the plain figure runs on the model's window.
+  await refresh($)
+  const current = await read($, reading)
+  const pct = current.context ?? 0
+  // The same state as prompt.submit's, so the next prompt does not repeat what this result carries. Parallel calls
+  // meet in this update: only the first sees the level fresh.
+  let isFresh = false
+  if (isArmed)
+    await update($, fired, ids => {
+      isFresh = cross(current, ids, thresholds).fresh.some(l => l.kind === 'context')
+      return isFresh ? [...ids.filter(id => id !== contextId), contextId] : ids
+    })
+  const now = await $.clock.now()
+  if (hasCommitted && pct >= contextAt) {
+    await update($, notes, list => [...list, { at: now, text: `commit at ${Math.round(pct)}%: asked to compact` }].slice(-5))
+    return nudge(pct)
+  }
+  if (!isFresh) return
+  const context = thresholds.filter(l => l.kind === 'context')
+  await update($, notes, list => [...list, { at: now, text: `${noteLabel(context)} in a turn` }].slice(-5))
+  return note(current, context, now, live, true)
+}
+
 export const register: Register = (on, options) => {
   const { action, contextAt, commitNudge } = readOptions(options)
   const thresholds = levels(contextAt)
@@ -431,21 +489,6 @@ export const register: Register = (on, options) => {
     return { result: `The ${reset.mode} runs when this turn ends. If your visible reply left out anything you meant to tell the user, write it now. Then end your turn with one short line.` }
   })
 
-  // Only where the tool exists, and only from the main thread, which owns the reset.
-  // shortcut: reads git's own summary, so `git commit -q` gets no reminder; check HEAD before and after if that matters.
-  if (commitNudge)
-    on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-      const r = await next(e)
-      if (live === 'suggest' || r.deny !== undefined || r.isError || e.agentId !== undefined) return r
-      if (!COMMIT.test(e.command) || !COMMITTED.test(r.result.stdout)) return r
-      await refresh($)
-      const pct = (await read($, reading)).context ?? 0
-      if (pct < contextAt) return r
-      const now = await $.clock.now()
-      await update($, notes, list => [...list, { at: now, text: `commit at ${Math.round(pct)}%: asked to compact` }].slice(-5))
-      return { ...r, context: [...(r.context ?? []), nudge(pct)] }
-    })
-
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
@@ -514,19 +557,27 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
+    // The main thread owns the reset. Only a command that can commit, and only where the tool exists, pays for the git calls.
+    const isMain = e.agentId === undefined && e.tool !== RESET_TOOL
+    const isCommit = isMain && commitNudge && live !== 'suggest' && e.tool === 'Bash' && COMMIT.test(e.command)
+    const before = isCommit ? await headOfRepo($) : undefined
     const at = await $.clock.now()
     const id = e.tool_use_id ?? `${e.tool}:${at}`
     const entry: MeterTool = { id, name: toolName(e.tool), target: target(e as unknown as Record<string, unknown>), sub: e.agentId !== undefined, at }
     await update($, tools, list => [entry, ...list.filter(t => t.id !== id)].slice(0, KEEP))
     let ok = false
+    let result: Awaited<ReturnType<typeof next>>
     try {
-      const result = await next(e)
+      result = await next(e)
       ok = result.deny === undefined && !result.isError
-      return result
     } finally {
       const ms = (await $.clock.now()) - at
       await update($, tools, list => list.map(t => (t.id === id ? { ...t, ms, ok } : t)))
     }
+    if (!isMain || result.deny !== undefined || result.isError) return result
+    // A failed lookup leaves the result as it was.
+    const added = await textAfterCall($, { isCommit, before, output: result.result, contextAt, thresholds, live }).catch(() => undefined)
+    return added === undefined ? result : { ...result, context: [...(result.context ?? []), added] }
   })
 
   on('turn.step', async function* ($, e, next) {

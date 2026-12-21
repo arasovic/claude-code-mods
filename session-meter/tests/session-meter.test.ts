@@ -381,14 +381,29 @@ test('a headless session gets no context_reset tool and the suggest note', { opt
   expect(text).not.toContain('context_reset')
 })
 
-// A reset session whose Bash prints `out.stdout`; `run` returns the context the call's result carries.
+// A reset session whose Bash prints `out.stdout`; `run` returns the context the call's result carries. Git answers
+// from `git`: HEAD's hash (empty for a repository with no commit), no repository, or no git at all.
 const commitSession = ($: Engine, on: On) => {
-  const { fill } = resetSession($, on)
-  const out = { stdout: '[main 1a2b3c4] Add the parser\n 2 files changed, 31 insertions(+), 4 deletions(-)\n' }
-  on('tool.call', () => ({ result: { stdout: out.stdout, stderr: '', interrupted: false } }) as never)
+  const { fill, submits } = resetSession($, on)
+  const out = { stdout: '[main 1a2b3c4] Add the parser\n 2 files changed, 31 insertions(+), 4 deletions(-)\n', isError: false }
+  const git = { head: 'a'.repeat(40), isRepo: true, isDown: false, onBash: () => {} }
+  const argvs: string[] = []
+  on('session.repo', () => ({ value: git.isRepo ? { root: '/repo', remote: null, internal: false, name: null } : null }))
+  on('process.run', (_$, e) => {
+    argvs.push(e.argv.join(' '))
+    if (git.isDown) throw new Error('git: not found')
+    const none = git.head === ''
+    return { value: { exitCode: none ? 1 : 0, stdout: none ? '' : git.head + '\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('tool.call', (_$, e) => {
+    if (e.tool === 'Bash') git.onBash()
+    return { isError: out.isError || undefined, result: { stdout: out.stdout, stderr: '', interrupted: false } } as never
+  })
   // agentId is not in every build's Bash input type, but it reaches the hook.
   const run = async (command = 'git commit -m "Add the parser"', agentId?: string) => (await $.tool.call({ tool: 'Bash', command, agentId } as never)).context
-  return { fill, out, run }
+  // The first prompt takes the context note, so a call after it meets only what the test is about.
+  const settle = () => $.prompt.submit({ text: 'go', wait: false, origin: { kind: 'composer' } })
+  return { fill, submits, out, git, argvs, run, settle }
 }
 
 test('with commitNudge, every commit while the context is full reminds the model to compact', { options: { contextAction: 'compact', commitNudge: true, autoOpen: false } }, async ($, on) => {
@@ -411,15 +426,113 @@ test('with commitNudge, every commit while the context is full reminds the model
 })
 
 test('commitNudge sends nothing when it is off', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
-  const { run } = commitSession($, on)
+  const { run, settle } = commitSession($, on)
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  await settle()
   expect(await run()).toBeUndefined()
 })
 
 test('commitNudge sends nothing in a plain headless run, which has no context_reset tool', { options: { contextAction: 'compact', commitNudge: true, autoOpen: false } }, async ($, on) => {
-  const { run } = commitSession($, on)
+  const { run, settle } = commitSession($, on)
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
+  await settle()
   expect(await run()).toBeUndefined()
+})
+
+const QUIET = 'git add -A && git commit -q -m "test: quiet commit"'
+
+test('a quiet commit (empty stdout) counts when HEAD moved, and a failed or no-op commit does not', { options: { contextAction: 'compact', commitNudge: true, autoOpen: false } }, async ($, on) => {
+  const { out, git, argvs, run } = commitSession($, on)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  out.stdout = ''
+
+  git.onBash = () => (git.head = 'b'.repeat(40))
+  expect(await run(QUIET)).toEqual([nudge(80)])
+  expect(argvs).toEqual(['git rev-parse --verify -q HEAD', 'git rev-parse --verify -q HEAD'])
+
+  // A commit with nothing to commit prints nothing under -q and leaves HEAD where it was.
+  git.onBash = () => {}
+  expect(await run(QUIET)).toBeUndefined()
+
+  // The first commit of a repository: no HEAD before, one after.
+  git.head = ''
+  git.onBash = () => (git.head = 'c'.repeat(40))
+  expect(await run(QUIET)).toEqual([nudge(80)])
+
+  // A commit that fails reports an error, whatever HEAD does.
+  git.onBash = () => (git.head = 'd'.repeat(40))
+  out.isError = true
+  expect(await run(QUIET)).toBeUndefined()
+})
+
+test('git is read only for a command that can commit, and the summary line still counts a commit made elsewhere', { options: { contextAction: 'compact', commitNudge: true, autoOpen: false } }, async ($, on) => {
+  const { out, argvs, run, settle } = commitSession($, on)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  await settle()
+
+  expect(await run('git log -1')).toBeUndefined()
+  expect(await run('git commit -q -m "x"', 'a1')).toBeUndefined()
+  expect(argvs).toEqual([])
+
+  // `cd other && git commit`: the session repository's HEAD never moves, the summary line still does the work.
+  expect(await run('cd ../other && git commit -m "x"')).toEqual([nudge(80)])
+  out.stdout = ''
+  expect(await run('cd ../other && git commit -q -m "x"')).toBeUndefined()
+})
+
+test('with no repository or no git, a commit command leaves the result as it was', { options: { contextAction: 'compact', commitNudge: true, autoOpen: false } }, async ($, on) => {
+  const { out, git, run, settle } = commitSession($, on)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  await settle()
+  out.stdout = ''
+  git.onBash = () => (git.head = 'b'.repeat(40))
+
+  git.isRepo = false
+  expect(await run(QUIET)).toBeUndefined()
+  git.isRepo = true
+  git.isDown = true
+  expect(await run(QUIET)).toBeUndefined()
+
+  // The summary line needs no git.
+  out.stdout = '[main 1a2b3c4] Add the parser\n'
+  expect(await run()).toEqual([nudge(80)])
+})
+
+test('a threshold crossed inside a turn is noted once in the tool result, never to a subagent, and not again at the next prompt', { options: { contextAction: 'compact', contextAt: 60, autoOpen: false } }, async ($, on) => {
+  const { fill, submits } = commitSession($, on)
+  fill.percent = 30
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  const call = async (agentId?: string) => (await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts', agentId } as never)).context
+
+  // Nothing has measured since the turn began, so only a measure of its own sees the fill grow.
+  expect(await call()).toBeUndefined()
+  fill.percent = 64
+  expect(await call('a1')).toBeUndefined()
+  const first = await call()
+  expect(first).toHaveLength(1)
+  expect(first?.[0]).toContain('context window is 64% full')
+  expect(first?.[0]).toContain('Before you end this turn, call the context_reset tool yourself')
+  expect(first?.[0]).not.toContain('natural break')
+  expect(await call()).toBeUndefined()
+
+  await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } })
+  expect(submits[0]?.context?.join('\n') ?? '').not.toContain('context window is')
+})
+
+test('a commit nudge and an in-turn note never share a tool result, and the nudge settles the level', { options: { contextAction: 'compact', contextAt: 60, commitNudge: true, autoOpen: false } }, async ($, on) => {
+  const { fill, submits, out, git, run } = commitSession($, on)
+  fill.percent = 30
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  out.stdout = ''
+  git.onBash = () => (git.head = 'b'.repeat(40))
+  fill.percent = 64
+
+  expect(await run(QUIET)).toEqual([nudge(64)])
+  // The level fired with the nudge, so the next call carries no note.
+  git.onBash = () => {}
+  expect(await run('ls')).toBeUndefined()
+  await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } })
+  expect(submits[0]?.context?.join('\n') ?? '').not.toContain('context window is')
 })
 
 test('a headless session the desktop attaches to gets the tool and compacts through a queued /compact', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
