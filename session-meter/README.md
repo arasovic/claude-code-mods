@@ -23,7 +23,7 @@ It also sends the model one hidden note when a threshold is crossed, and again o
 
 The note goes in as prompt context, not as a system prompt change, so the prompt cache is not invalidated. The pane lists the last five notes it sent.
 
-The context note can also arrive inside a long turn. After each tool call from the main conversation, the mod checks whether the context has passed `contextAt` and the note has not gone out yet. If so, the note goes with that tool's result, once, and the next prompt does not repeat it. A long turn can no longer run on to Claude Code's own auto-compact before the model hears about it. The figure is measured at the call, so the note can come one tool call after the one that filled the window. Subagent calls get no note.
+The context note can also arrive inside a long turn. After each tool call from the main conversation, the mod checks whether the context has passed `contextAt` and the note has not gone out yet. If so, the note goes with that tool's result, once. If the context is still past `contextAt` at your next message, that message carries the note once more, and no later one does. After a compaction neither repeats. A long turn can no longer run on to Claude Code's own auto-compact before the model hears about it. The figure is measured at the call, so the note can come one tool call after the one that filled the window. Subagent calls get no note.
 
 ## Letting the model reset the context
 

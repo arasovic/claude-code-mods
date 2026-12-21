@@ -498,8 +498,8 @@ test('with no repository or no git, a commit command leaves the result as it was
   expect(await run()).toEqual([nudge(80)])
 })
 
-test('a threshold crossed inside a turn is noted once in the tool result, never to a subagent, and not again at the next prompt', { options: { contextAction: 'compact', contextAt: 60, autoOpen: false } }, async ($, on) => {
-  const { fill, submits } = commitSession($, on)
+test('a threshold crossed inside a turn is noted once in the tool result and never to a subagent', { options: { contextAction: 'compact', contextAt: 60, autoOpen: false } }, async ($, on) => {
+  const { fill } = commitSession($, on)
   fill.percent = 30
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
   const call = async (agentId?: string) => (await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts', agentId } as never)).context
@@ -514,12 +514,9 @@ test('a threshold crossed inside a turn is noted once in the tool result, never 
   expect(first?.[0]).toContain('Before you end this turn, call the context_reset tool yourself')
   expect(first?.[0]).not.toContain('natural break')
   expect(await call()).toBeUndefined()
-
-  await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } })
-  expect(submits[0]?.context?.join('\n') ?? '').not.toContain('context window is')
 })
 
-test('a commit nudge and an in-turn note never share a tool result, and the nudge settles the level', { options: { contextAction: 'compact', contextAt: 60, commitNudge: true, autoOpen: false } }, async ($, on) => {
+test('a commit nudge and an in-turn note never share a tool result, and the nudge settles the turn\'s level', { options: { contextAction: 'compact', contextAt: 60, commitNudge: true, autoOpen: false } }, async ($, on) => {
   const { fill, submits, out, git, run } = commitSession($, on)
   fill.percent = 30
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
@@ -528,11 +525,56 @@ test('a commit nudge and an in-turn note never share a tool result, and the nudg
   fill.percent = 64
 
   expect(await run(QUIET)).toEqual([nudge(64)])
-  // The level fired with the nudge, so the next call carries no note.
+  // The turn's level fired with the nudge, so the next call carries no note. The nudge left the prompt's level alone,
+  // so the next prompt still carries the note, once.
   git.onBash = () => {}
   expect(await run('ls')).toBeUndefined()
   await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } })
-  expect(submits[0]?.context?.join('\n') ?? '').not.toContain('context window is')
+  expect(submits[0]?.context?.join('\n') ?? '').toContain('context window is 64% full')
+})
+
+// A session at 30% whose first prompt has gone by; `call` runs a main-thread tool call and returns the context its result carries.
+const crossingSession = async ($: Engine, on: On) => {
+  const { fill, submits } = commitSession($, on)
+  fill.percent = 30
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  const prompt = async () => (await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } }), submits.at(-1)?.context?.join('\n') ?? '')
+  const call = async () => (await $.tool.call({ tool: 'Read', file_path: '/repo/a.ts' } as never)).context
+  await prompt()
+  return { fill, prompt, call }
+}
+
+test('a model that ignores the in-turn note hears of it once more at the next prompt, and not a third time', { options: { contextAction: 'compact', contextAt: 60, autoOpen: false } }, async ($, on) => {
+  const { fill, prompt, call } = await crossingSession($, on)
+
+  fill.percent = 64
+  expect(await call()).toHaveLength(1)
+  expect(await prompt()).toContain('context window is 64% full')
+  expect(await prompt()).not.toContain('context window is')
+})
+
+test('a model that compacted after the in-turn note hears nothing at the next prompt, and a later crossing is noted again', { options: { contextAction: 'compact', contextAt: 60, autoOpen: false } }, async ($, on) => {
+  const { fill, prompt, call } = await crossingSession($, on)
+
+  fill.percent = 64
+  expect(await call()).toHaveLength(1)
+  fill.percent = 25
+  expect(await prompt()).not.toContain('context window is')
+
+  fill.percent = 66
+  expect((await call())?.[0]).toContain('context window is 66% full')
+  expect(await prompt()).toContain('context window is 66% full')
+  expect(await prompt()).not.toContain('context window is')
+})
+
+test('a prompt that carries the context note leaves no in-turn note behind it', { options: { contextAction: 'compact', contextAt: 60, autoOpen: false } }, async ($, on) => {
+  const { fill, prompt, call } = await crossingSession($, on)
+
+  fill.percent = 70
+  expect(await prompt()).toContain('context window is 70% full')
+  expect(await call()).toBeUndefined()
+  expect(await prompt()).not.toContain('context window is')
+  expect(await call()).toBeUndefined()
 })
 
 test('a headless session the desktop attaches to gets the tool and compacts through a queued /compact', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
