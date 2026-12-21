@@ -314,6 +314,61 @@ const WRITE_HINT = 'That would replace the real value with the tag. Change only 
 const tally = { hidden: 0, blocked: 0, scrubOff: true }
 let home = ''
 
+// What was blocked or hidden, for /secret-guard. Sources and categories are fixed labels (a tool name, a door, a rule name),
+// never the text of a command, a path or a value: those can hold the secret itself.
+type Kind = 'blocked' | 'hidden'
+type Group = { kind: Kind; source: string; category: string; count: number }
+const BLOCKED = {
+  file: 'credential file',
+  link: 'link to a credential file',
+  command: 'secret command',
+  commandFile: 'credential file in a command',
+  tooMany: 'too many file checks',
+  send: 'would send a secret',
+  tag: 'would write a hidden-value tag',
+  failedBefore: 'check failed before the call',
+  failedAfter: 'check failed after the call started',
+  mention: 'credential file mention',
+} as const
+const RECENT_LIMIT = 10
+const groups = new Map<string, Group>()
+const recent: { at: number; kind: Kind; source: string; category: string }[] = []
+
+// A cheap push: the tool.call handler that runs when a check fails has one second.
+const record = (kind: Kind, source: string, category: string, count = 1) => {
+  const key = [kind, source, category].join('\0')
+  const group = groups.get(key) ?? { kind, source, category, count: 0 }
+  group.count += count
+  groups.set(key, group)
+  recent.push({ at: Date.now(), kind, source, category })
+  if (recent.length > RECENT_LIMIT) recent.shift()
+}
+
+// One event per rule, with the rule's count: a result that held three keys of one kind is one hide of that rule.
+const recordHidden = (source: string, found: string[]) => {
+  const counts = new Map<string, number>()
+  for (const rule of found) counts.set(rule, (counts.get(rule) ?? 0) + 1)
+  for (const [rule, count] of counts) record('hidden', source, rule, count)
+}
+
+const COMMAND = 'secret-guard'
+const commandSpec = { name: COMMAND, description: 'Shows what secret-guard blocked or hid in this session', immediate: true } as const
+
+// The engine puts the plugin name before the answer, so the text does not repeat it.
+// toTimeString starts with the local HH:MM:SS.
+const clock = (at: number) => new Date(at).toTimeString().slice(0, 8)
+
+export const blocksView = (t: typeof tally = tally) => {
+  if (t.blocked === 0 && t.hidden === 0) return 'Nothing blocked or hidden since this load.'
+  const lines = [`Since this load: ${t.blocked} blocked, ${t.hidden} hidden`]
+  for (const [kind, title] of [['blocked', 'Blocked'], ['hidden', 'Hidden']] as const) {
+    const rows = [...groups.values()].filter(g => g.kind === kind).sort((a, b) => b.count - a.count)
+    if (rows.length > 0) lines.push('', title, ...rows.map(g => `  ${g.source} · ${g.category}: ${g.count}`))
+  }
+  lines.push('', `Last ${recent.length}, newest first`, ...[...recent].reverse().map(r => `  ${clock(r.at)}  ${r.kind}  ${r.source} · ${r.category}`))
+  return lines.join('\n')
+}
+
 export const statusText = (t: typeof tally) => {
   const light = t.blocked > 0 ? '🔴' : t.hidden > 0 ? '🟡' : '🟢'
   const parts = [t.hidden > 0 ? `${t.hidden} hidden` : 'none seen', t.blocked > 0 ? `${t.blocked} blocked` : '']
@@ -435,14 +490,17 @@ export const register: Register = (on, options) => {
     home = (await $.env.get('HOME')) ?? ''
     tally.scrubOff = (await $.env.get('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB')) !== '1'
     show($)
+    // The status and the tool matter more than the command: a refused registration must not stop them.
+    try { await $.command.register(commandSpec) } catch { /* the status line still shows the counts */ }
     await $.tool.register(envCheckSpec)
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
     const args = e as Record<string, unknown>
-    const deny = (reason: string, hint = READ_HINT) => {
+    const deny = (category: string, reason: string, hint = READ_HINT) => {
       tally.blocked++
+      record('blocked', e.tool, category)
       show($)
       return { deny: `secret-guard: ${reason}. ${hint}` }
     }
@@ -450,15 +508,17 @@ export const register: Register = (on, options) => {
     const pathKey = FILE_TOOLS[e.tool]
     const path = pathKey ? args[pathKey] : undefined
     if (typeof path === 'string') {
-      if (sensitivePath(path, home)) return deny(`${path} is a credential file`)
-      if (await leadsToCredentialFile($, path)) return deny(`${path} leads to a credential file`)
+      if (sensitivePath(path, home)) return deny(BLOCKED.file, `${path} is a credential file`)
+      if (await leadsToCredentialFile($, path)) return deny(BLOCKED.link, `${path} leads to a credential file`)
     }
     if (e.tool === 'Bash' && typeof args.command === 'string') {
-      const reason = secretCommand(args.command, home) ?? await fileReason($, args.command)
-      if (reason) return deny(reason, reason === TOO_MANY ? TOO_MANY_HINT : READ_HINT)
+      const printed = secretCommand(args.command, home)
+      if (printed) return deny(BLOCKED.command, printed)
+      const reason = await fileReason($, args.command)
+      if (reason) return reason === TOO_MANY ? deny(BLOCKED.tooMany, reason, TOO_MANY_HINT) : deny(BLOCKED.commandFile, reason)
     }
-    if (!LOCAL_WRITES.has(e.tool) && scrub(JSON.stringify(args)).rules.length > 0) return deny('this call would send a secret', SEND_HINT)
-    if (writesPlaceholder(e.tool, args)) return deny('this call would write a hidden-value tag', WRITE_HINT)
+    if (!LOCAL_WRITES.has(e.tool) && scrub(JSON.stringify(args)).rules.length > 0) return deny(BLOCKED.send, 'this call would send a secret', SEND_HINT)
+    if (writesPlaceholder(e.tool, args)) return deny(BLOCKED.tag, 'this call would write a hidden-value tag', WRITE_HINT)
 
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError) return ran
@@ -466,12 +526,14 @@ export const register: Register = (on, options) => {
     const result = scrubDeep(ran.result, found)
     if (found.length === 0) return ran
     tally.hidden += found.length
+    recordHidden(e.tool, found)
     show($)
     return { result, context: ran.context }
   }).catch(($, e, next) => {
     // A failed hook is skipped, so the tool would run, or its raw result would stand. Refuse in both cases: replaying `next`
     // here would hand back the unscrubbed result. The handler has one second, so it does nothing else.
     tally.blocked++
+    record('blocked', e.tool, next.called ? BLOCKED.failedAfter : BLOCKED.failedBefore)
     show($)
     // Once `next` was called the tool may have run (a push, a write), and a refusal undoes nothing, so the model must not
     // read it as "did not run".
@@ -488,6 +550,7 @@ export const register: Register = (on, options) => {
   on('prompt.mention', async ($, e, next) => {
     if (!sensitivePath(e.path, home) && !(await leadsToCredentialFile($, e.path))) return next(e)
     tally.blocked++
+    record('blocked', '@ mention', BLOCKED.mention)
     show($)
     $.ui.toast(`@${e.mention} was not attached, because it is a credential file.`)
     return { deny: 'secret-guard: a credential file' }
@@ -508,7 +571,12 @@ export const register: Register = (on, options) => {
     const content = scrubDeep(e.message.content, found)
     if (found.length === 0) return next(e)
     tally.hidden += found.length
+    recordHidden(e.door, found)
     show($)
     return next({ ...e, message: { ...e.message, content } })
   }).catch(($, e, next) => next.called ? next(e) : next({ ...e, message: { ...e.message, content: withheld(e.message.content) } }))
+
+  // A guard that throws is skipped, so a failed view answers with a fixed line.
+  on('command.run', { command: COMMAND }, () => ({ text: blocksView(), isTextDisplayOnly: true as const }))
+    .catch(() => ({ text: 'The view failed.', isTextDisplayOnly: true as const }))
 }
