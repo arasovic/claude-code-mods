@@ -28,26 +28,26 @@ export function shown(output: string) {
   return { sha: sha.trim(), lines }
 }
 
-// The commit HEAD points to in the repo, or '' when it has none or git cannot run.
-async function head($: EngineInterface, root: string) {
-  try {
-    const r = await $.process.run(['git', 'rev-parse', 'HEAD'], { cwd: root })
-    return r.exitCode === 0 ? r.stdout.trim() : ''
-  } catch {
-    return ''
-  }
+// HEAD's hash; '' when the repository has no commit yet (git exits 1); undefined when git cannot say.
+// Kept equivalent to session-meter's copy: mods cannot import each other.
+const readHead = async ($: EngineInterface, root: string) => {
+  const r = await $.process.run(['git', 'rev-parse', '--verify', '-q', 'HEAD'], { cwd: root }).catch(() => undefined)
+  return r === undefined ? undefined : r.exitCode === 0 ? r.stdout.trim() : r.exitCode === 1 ? '' : undefined
 }
 
-// A commit with no summary line (git commit -q) shows only as a new HEAD.
-async function moved($: EngineInterface, root: string, before: string) {
-  try {
-    const after = await head($, root)
-    if (!after || after === before) return undefined
-    const r = await $.process.run(['git', 'show', '--numstat', '--format=%h', after], { cwd: root })
-    return r.exitCode === 0 ? shown(r.stdout) : undefined
-  } catch {
-    return undefined
-  }
+// The session repository and its HEAD before a command that may commit; undefined with no repository or no answer.
+const headOfRepo = async ($: EngineInterface) => {
+  const repo = await $.session.repo().catch(() => null)
+  const head = repo ? await readHead($, repo.root) : undefined
+  return repo && head !== undefined ? { root: repo.root, head } : undefined
+}
+
+// A commit with no summary line (git commit -q) shows only as a HEAD that moved to a commit, a root commit included.
+async function moved($: EngineInterface, before: { root: string; head: string } | undefined) {
+  const head = before && (await readHead($, before.root))
+  if (!before || !head || head === before.head) return undefined
+  const r = await $.process.run(['git', 'show', '--numstat', '--format=%h', head], { cwd: before.root }).catch(() => undefined)
+  return r?.exitCode === 0 ? shown(r.stdout) : undefined
 }
 
 export const register: Register = on => {
@@ -82,13 +82,12 @@ export const register: Register = on => {
   // A subagent that commits is not told to review: it often cannot, and the main thread reviews its work.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const isCommit = !e.agentId && COMMIT.test(e.command)
-    // Only a commit command pays for the git calls. No repo means no HEAD to compare.
-    const root = isCommit ? await $.session.repo().then(repo => repo?.root, () => undefined) : undefined
-    const before = root === undefined ? '' : await head($, root)
+    // Only a commit command pays for the git calls.
+    const before = isCommit ? await headOfRepo($) : undefined
     const r = await next(e)
     if (r.deny !== undefined || r.isError || !isCommit) return r
     // The summary line also covers a commit in another folder, by cd or -C.
-    const commit = committed(r.result.stdout) ?? (root === undefined ? undefined : await moved($, root, before))
+    const commit = committed(r.result.stdout) ?? (await moved($, before))
     if (!commit) return r
     const wasReviewed = isReviewed
     isReviewed = isNoted = false

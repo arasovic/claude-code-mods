@@ -26,6 +26,7 @@ review-ping: commit 1a2b3c4 changed 35 lines with no review; Claude was asked to
 - Commits a subagent makes get no note. The main thread reviews its work.
 - Only commits Claude makes with its Bash tool are seen, not commits you make in your own terminal.
 - Small commits never add up: three commits of 20 lines get no note.
+- A commit that another program makes in the same repository while the command runs counts as that command's commit.
 
 ## Install
 
