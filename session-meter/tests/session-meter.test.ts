@@ -757,6 +757,20 @@ const WAITS = 'waits for the user because the work already continued on its own 
 const WAITING = 'waiting for you after 5 automatic continues in a row'
 const GO_ON = { text: 'go on', wait: false, origin: { kind: 'composer' } } as const
 
+test('the message after a clear names the session folder, whether it goes out on its own or with the person\'s next message', { options: { contextAction: 'compact-or-clear', autoOpen: false } }, async ($, on) => {
+  const held = new Map<string, unknown>()
+  const { submits } = resetSession($, on, undefined, held)
+  await startDesktop($, on)
+
+  await endReset($, { mode: 'clear', handoff: HANDOFF })
+  expect(submits[0]?.text).toContain('working directory /repo.')
+
+  held.set('continues', 5)
+  await endReset($, { mode: 'clear', handoff: HANDOFF })
+  await $.prompt.submit(GO_ON)
+  expect(submits[1]?.context?.join('\n')).toContain('working directory /repo.')
+})
+
 test('five automatic continues in a row go out; the sixth reset compacts and waits, and its step goes with the person\'s next message', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
   const { compacts, submits, toasts } = resetSession($, on)
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
