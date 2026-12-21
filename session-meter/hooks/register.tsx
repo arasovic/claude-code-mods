@@ -51,6 +51,9 @@ const WINDOWS = [
 
 const reading = atom({ plugin: 'session-meter', key: 'reading' } as const, { context: null, limits: [] } as MeterReading)
 const fired = atom({ plugin: 'session-meter', key: 'fired' } as const, [] as string[])
+// The context level as the tool.call hook sees it: set by a note sent inside a turn or by the prompt's own context note,
+// so one turn gets at most one context note. It never stands in for `fired`, which only a prompt sets.
+const turnFired = atom({ plugin: 'session-meter', key: 'turnFired' } as const, [] as string[])
 const breakdown = atom({ plugin: 'session-meter', key: 'breakdown' } as const, null as MeterBreakdown | null)
 const history = atom({ plugin: 'session-meter', key: 'history' } as const, [] as number[])
 const samples = atom({ plugin: 'session-meter', key: 'samples' } as const, [] as MeterSample[])
@@ -72,12 +75,16 @@ const agentTypes = new Map<string, string>()
 const valueOf = (r: MeterReading, kind: string) =>
   kind === 'context' ? (r.context ?? undefined) : r.limits.find(l => l.kind === kind)?.percentUsed
 
-export const cross = (r: MeterReading, firedIds: readonly string[], list = levels(60)) => {
-  const kept = firedIds.filter(id => {
+// The fired ids that stay fired: one whose figure has fallen REARM below its level is released.
+const stillFired = (r: MeterReading, firedIds: readonly string[], list: readonly Level[]) =>
+  firedIds.filter(id => {
     const level = list.find(l => l.id === id)
     const value = level && valueOf(r, level.kind)
     return level !== undefined && (value === undefined || value >= level.at - REARM)
   })
+
+export const cross = (r: MeterReading, firedIds: readonly string[], list = levels(60)) => {
+  const kept = stillFired(r, firedIds, list)
   const fresh = list.filter(l => !kept.includes(l.id) && (valueOf(r, l.kind) ?? 0) >= l.at)
   return { fired: [...kept, ...fresh.map(l => l.id)], fresh }
 }
@@ -346,35 +353,36 @@ const hasHeadMoved = async ($: EngineInterface, before: { root: string; head: st
 
 // What a main-thread tool result carries besides the tool's own output: the commit nudge, or else the context note
 // for a threshold crossed inside this turn. One text at most, so the two never stack. The nudge wins, as it already
-// tells the model to call the tool.
+// tells the model to call the tool. Both settle only the turn's own level: a model that ignores them hears of the
+// crossing once more at the next prompt, and a model that compacted does not.
 type AfterCall = { isCommit: boolean; before: Awaited<ReturnType<typeof headOfRepo>>; output: unknown; contextAt: number; thresholds: ReturnType<typeof levels>; live: ContextAction }
 const textAfterCall = async ($: EngineInterface, { isCommit, before, output, contextAt, thresholds, live }: AfterCall) => {
   const stdout = (output as { stdout?: unknown } | null)?.stdout
   const hasCommitted = isCommit && ((typeof stdout === 'string' && COMMITTED.test(stdout)) || (await hasHeadMoved($, before)))
   // A level that fired stays quiet until it re-arms, so most calls end here without a measure.
   const contextId = `context:${contextAt}`
-  const isArmed = !(await read($, fired)).includes(contextId)
+  const isArmed = !(await read($, turnFired)).includes(contextId)
   if (!hasCommitted && (!isArmed || (await read($, pending)))) return
   // session.measure runs after a turn, not a step, so the stored reading is from before this turn. The summary
   // breakdown is the figure prompt.submit and the tool compare with contextAt; the plain figure runs on the model's window.
   await refresh($)
   const current = await read($, reading)
   const pct = current.context ?? 0
-  // The same state as prompt.submit's, so the next prompt does not repeat what this result carries. Parallel calls
-  // meet in this update: only the first sees the level fresh.
+  const context = thresholds.filter(l => l.kind === 'context')
+  // The measure also re-arms the turn's level, as prompt.submit does for its own. Parallel calls meet in this
+  // update: only the first sees the level fresh.
   let isFresh = false
-  if (isArmed)
-    await update($, fired, ids => {
-      isFresh = cross(current, ids, thresholds).fresh.some(l => l.kind === 'context')
-      return isFresh ? [...ids.filter(id => id !== contextId), contextId] : ids
-    })
+  await update($, turnFired, ids => {
+    const crossed = cross(current, ids, context)
+    isFresh = crossed.fresh.length > 0
+    return crossed.fired
+  })
   const now = await $.clock.now()
   if (hasCommitted && pct >= contextAt) {
     await update($, notes, list => [...list, { at: now, text: `commit at ${Math.round(pct)}%: asked to compact` }].slice(-5))
     return nudge(pct)
   }
   if (!isFresh) return
-  const context = thresholds.filter(l => l.kind === 'context')
   await update($, notes, list => [...list, { at: now, text: `${noteLabel(context)} in a turn` }].slice(-5))
   return note(current, context, now, live, true)
 }
@@ -462,6 +470,14 @@ export const register: Register = (on, options) => {
     const r = await read($, reading)
     const crossed = cross(r, await read($, fired), thresholds)
     await update($, fired, () => crossed.fired)
+    // The turn's level follows: released by the same drop, and set when this prompt carries the context note, so no
+    // second note follows from a tool result in this turn.
+    const contextId = `context:${contextAt}`
+    const isContextFresh = crossed.fresh.some(l => l.kind === 'context')
+    await update($, turnFired, ids => {
+      const kept = stillFired(r, ids, thresholds)
+      return isContextFresh && !kept.includes(contextId) ? [...kept, contextId] : kept
+    })
     if (crossed.fresh.length === 0) return next(prompt)
     const now = await $.clock.now()
     await update($, notes, list => [...list, { at: now, text: noteLabel(crossed.fresh) }].slice(-5))

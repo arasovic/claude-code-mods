@@ -15,6 +15,7 @@ declare module 'claude-code' {
     'session-meter': {
       reading: MeterReading
       fired: string[]
+      turnFired: string[]
       breakdown: MeterBreakdown | null
       history: number[]
       samples: MeterSample[]
