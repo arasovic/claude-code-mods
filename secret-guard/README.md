@@ -13,6 +13,7 @@ Keeps secrets out of the conversation. API keys and private keys are hidden befo
 - **Blocks sending a secret out.** A command, web request or MCP call whose arguments carry a key is refused.
 - **Checks an env file without showing it.** Claude can call the `env_check` tool to ask whether `.env` or another env file sets a variable. The answer is `set`, `empty` or `missing`. It also says when the template, such as `.env.example`, does not list the name. The tool reads the file, but Claude never sees a value or its length. When the mod blocks a read or a command, the refusal names the tool.
 - **Shows a status light.** 🟢 nothing seen, 🟡 something was hidden, 🔴 something was blocked. `env scrub off` means Claude Code still passes your environment variables to the commands it runs (see below).
+- **Shows what it caught with `/secret-guard`.** The view gives the totals, the blocks and hides grouped by tool and kind (`Bash · secret command: 2`, `Read · aws-key: 1`), and the last 10 events with their local time. It never shows a command, a path or a value, because those can hold the secret. The counts start over when the mod reloads. The answer is for you alone: Claude does not read it.
 
 ## Turn on env scrubbing too
 
