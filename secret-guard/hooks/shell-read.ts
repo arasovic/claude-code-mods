@@ -143,18 +143,23 @@ export const withoutHeredocs = (command: string): string => {
 // Splits a segment into the words the path check reads. Whitespace, `<`, `>` and `=` split even inside quotes,
 // because a quoted string can hold a command (`bash -c "cat .env"`). Quotes are removed. A backslash outside
 // quotes escapes the next character, so `\.env` is `.env`; inside single quotes it stays, so `'\.env'` is a pattern.
-export const pathWords = (segment: string): string[] => {
+// With `keepsQuoted` nothing splits inside quotes, so `"my key.pem"` is one word and `""` an empty one, as
+// the shell reads them.
+export const pathWords = (segment: string, keepsQuoted = false): string[] => {
   const words: string[] = []
   let current = ''
   let quote: '"' | "'" | null = null
+  let isQuoted = false
   for (let index = 0; index < segment.length; index++) {
     const char = segment[index] ?? ''
     const next = segment[index + 1] ?? ''
-    if (/[\s<>=]/.test(char)) {
-      if (current) words.push(current)
+    if (/[\s<>=]/.test(char) && !(keepsQuoted && quote !== null)) {
+      if (current || (keepsQuoted && isQuoted)) words.push(current)
       current = ''
+      isQuoted = false
     } else if (quote === null && (char === "'" || char === '"')) {
       quote = char
+      isQuoted = true
     } else if (char === quote) {
       quote = null
     } else if (char === '\\' && (quote === null || (quote === '"' && '$`"\\'.includes(next)))) {
@@ -164,7 +169,7 @@ export const pathWords = (segment: string): string[] => {
       current += char
     }
   }
-  if (current) words.push(current)
+  if (current || (keepsQuoted && isQuoted)) words.push(current)
   return words
 }
 
