@@ -23,6 +23,7 @@ This is off by default, because it makes a few `gh` calls at every start.
 ## Limits
 
 - It needs [`gh`](https://cli.github.com), logged in to the repo's GitHub account.
+- The mod declares `api.github.com` as its only network host. With a GitHub Enterprise repo, `gh` talks to that server instead, which the declaration does not list.
 - It polls every 10 seconds and gives up after 60 minutes.
 - It reads the commit from `origin`. A push to another remote falls back to the local branch.
 - It sees pushes made through Claude's Bash tool. A push from another terminal is not seen.
