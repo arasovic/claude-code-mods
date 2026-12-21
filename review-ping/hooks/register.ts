@@ -1,4 +1,4 @@
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 // shortcut: one fixed size, and docs count as much as code; make it an option if small or docs-only commits ping too often.
 const MIN_LINES = 30
@@ -17,6 +17,37 @@ export function committed(output: string) {
   let lines = 0
   for (const [, added, removed] of output.matchAll(/^ \d+ files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/gm)) lines += Number(added ?? 0) + Number(removed ?? 0)
   return { sha, lines }
+}
+
+// `git show --numstat --format=%h <commit>` prints the short hash, then "added<TAB>removed<TAB>path" per file; a binary file shows "-".
+export function shown(output: string) {
+  const [sha, ...rows] = output.split('\n').filter(row => row.trim())
+  if (!sha) return undefined
+  let lines = 0
+  for (const [, added, removed] of rows.map(row => row.match(/^(\d+|-)\t(\d+|-)\t/) ?? [])) lines += (Number(added) || 0) + (Number(removed) || 0)
+  return { sha: sha.trim(), lines }
+}
+
+// The commit HEAD points to in the repo, or '' when it has none or git cannot run.
+async function head($: EngineInterface, root: string) {
+  try {
+    const r = await $.process.run(['git', 'rev-parse', 'HEAD'], { cwd: root })
+    return r.exitCode === 0 ? r.stdout.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+// A commit with no summary line (git commit -q) shows only as a new HEAD.
+async function moved($: EngineInterface, root: string, before: string) {
+  try {
+    const after = await head($, root)
+    if (!after || after === before) return undefined
+    const r = await $.process.run(['git', 'show', '--numstat', '--format=%h', after], { cwd: root })
+    return r.exitCode === 0 ? shown(r.stdout) : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export const register: Register = on => {
@@ -50,10 +81,14 @@ export const register: Register = on => {
 
   // A subagent that commits is not told to review: it often cannot, and the main thread reviews its work.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const isCommit = !e.agentId && COMMIT.test(e.command)
+    // Only a commit command pays for the git calls. No repo means no HEAD to compare.
+    const root = isCommit ? await $.session.repo().then(repo => repo?.root, () => undefined) : undefined
+    const before = root === undefined ? '' : await head($, root)
     const r = await next(e)
-    if (r.deny !== undefined || r.isError || e.agentId || !COMMIT.test(e.command)) return r
-    // shortcut: reads git's own summary, so `git commit -q` sends nothing; run `git show --numstat` if that matters.
-    const commit = committed(r.result.stdout)
+    if (r.deny !== undefined || r.isError || !isCommit) return r
+    // The summary line also covers a commit in another folder, by cd or -C.
+    const commit = committed(r.result.stdout) ?? (root === undefined ? undefined : await moved($, root, before))
     if (!commit) return r
     const wasReviewed = isReviewed
     isReviewed = isNoted = false
