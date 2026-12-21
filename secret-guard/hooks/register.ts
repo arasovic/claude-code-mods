@@ -44,16 +44,24 @@ const SHOWN_BY = String.raw`(?<shownBy>(?:(?:[^\s:"'{=]+:){1,4}|[^\s:"'{=][^\n:"
 // so AUTHOR, BYPASS and GOOGLE_OAUTH stay; PWD needs a prefix, so the shell's PWD and OLDPWD stay.
 // Passwords are often short, so they hide from 8 characters and other secrets from 12. An opening tag may come first: the first
 // line a Monitor watch reports reaches the model as `<event>DB_PASSWORD=…`.
+// A dash before the name is a list item, the usual form in a compose file (`- DB_PASSWORD=…`).
 const envLine = (name: string, min: number) =>
-  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:\s*|${SHOWN_BY})["']?(?:export\s+)?(?:${name})\s*=\s*["']?)(?<value>[^\s"'#$<]{${min},})`, 'gm')
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:\s*|${SHOWN_BY})(?<item>-[ \t]+)?["']?(?:export\s+)?(?:${name})\s*=\s*["']?)(?<value>[^\s"'#$<]{${min},})`, 'gm')
+// Kubernetes: `- name: DB_PASSWORD` with its `value:` on the next line. `{{ … }}` is a template's reference.
+const nameAndValue = (name: string, min: number) =>
+  new RegExp(String.raw`(?<head>\bname:[ \t]+["']?(?:${name})["']?[ \t]*\r?\n(?:[ \t]*|${SHOWN_BY})value:[ \t]+["']?)(?<value>[^\s"'#$<{]{${min},})`, 'g')
 // code, JSON: a quoted literal assigned to a secret-shaped name
 const quotedLiteral = (name: string, min: number) =>
   new RegExp(String.raw`(?<head>["']?\b[\w.-]*(?:${name})["']?\s*[:=]\s*(["']))(?<value>[^"'\s$<{]{${min},})(?=\2)`, 'gi')
 
 // Only the value is hidden; the name stays so the model knows the key exists.
+const KEY_NAMES = String.raw`[A-Z0-9_]*(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?AUTH`
+const PASSWORD_NAMES = String.raw`[A-Z0-9_]*(?:PASSWORD|PASSWD)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?PASS|[A-Z0-9_]*_PWD`
 const ASSIGNMENTS = [
-  envLine(String.raw`[A-Z0-9_]*(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?AUTH`, 12),
-  envLine(String.raw`[A-Z0-9_]*(?:PASSWORD|PASSWD)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?PASS|[A-Z0-9_]*_PWD`, 8),
+  envLine(KEY_NAMES, 12),
+  envLine(PASSWORD_NAMES, 8),
+  nameAndValue(KEY_NAMES, 12),
+  nameAndValue(PASSWORD_NAMES, 8),
   quotedLiteral('secret|token|api_?key|access_?key|private_?key', 12),
   quotedLiteral('password|passwd', 8),
   // YAML: an unquoted value that runs to the end of the line. It needs a digit, and code punctuation or a dotted name
@@ -108,8 +116,9 @@ export const scrub = (text: string): { text: string; rules: string[] } => {
   const spans = [...known.matchAll(/\[secret-guard: [a-z0-9-]+\]/g)].map(match => span(match.index, match[0].length))
   const tags = spans.length
   for (const pattern of ASSIGNMENTS) for (const match of known.matchAll(pattern)) {
-    const { head = '', value = '', shownBy } = match.groups ?? {}
-    if (hideable(value) && !(shownBy && isShownCode(head, value))) spans.push(span(match.index + head.length, value.length, 'secret-value'))
+    const { head = '', value = '', shownBy, item } = match.groups ?? {}
+    // A dash can also be a diff's removed line.
+    if (hideable(value) && !((shownBy || item) && isShownCode(head, value))) spans.push(span(match.index + head.length, value.length, 'secret-value'))
   }
   for (const [rule, pattern] of project?.patterns ?? [])
     for (const match of known.matchAll(pattern)) spans.push(span(match.index, match[0].length, rule))

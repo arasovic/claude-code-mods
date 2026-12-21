@@ -76,6 +76,35 @@ test('source code stays readable behind what grep, diff and numbered text put be
   ]) expect(scrub(`${before}${line}`).text).toBe(`${before}${line}`)
 })
 
+test('a compose list item and a Kubernetes name and value pair hide only the value, behind a prefix too', () => {
+  const pw = 'hunter2' + 'hunter2x'
+  const hidden = tag('secret-value')
+  for (const before of ['', ...SHOWN_BY]) {
+    const shown = (text: string) => text.split('\n').map(line => before + line).join('\n')
+    for (const text of [
+      `    environment:\n      - DB_PASSWORD=${pw}\n      - PORT=3000`,
+      `- DB_PASSWORD=${pw}`,
+      `\t-  "DB_PASSWORD=${pw}"`,
+      `            - 'API_TOKEN=${pw}'`,
+      `  - name: DB_PASSWORD\n    value: ${pw}\n  - name: PORT\n    value: "3000"`,
+      `  - name: "API_TOKEN"\r\n    value: '${pw}'\r\n`,
+    ]) expect(scrub(shown(text)).text).toBe(shown(text.replace(pw, hidden)))
+    for (const text of [
+      '      - DB_PASSWORD=${DB_PASSWORD}',
+      '      - "DB_PASSWORD=$DB_PASSWORD"',
+      '      - DB_PASSWORD',
+      '- token = something12345',
+      '- set PASSWORD=hunter2hunter2 in the shell',
+      '-\tX_TOKEN = C.NL80211_X_TOKEN',
+      '- TOKEN_READ = STANDARD_RIGHTS_READ | TOKEN_QUERY',
+      '  - name: DB_PASSWORD\n    valueFrom:\n      secretKeyRef: database-login1',
+      '  - name: DB_PASSWORD\n    value: $(OTHER_PASSWORD_1)',
+      '  - name: DB_PASSWORD\n    value: "{{.Values.password1}}"',
+      '  - name: DB_PASSWORD\n  - name: LOG_FORMAT\n    value: information1',
+    ]) expect(scrub(shown(text)).text).toBe(shown(text))
+  }
+})
+
 test('names ending in AUTH or PASS hide their value', () => {
   expect(scrub('export REDISCLI_AUTH=' + 'q7'.repeat(16)).text).toBe('export REDISCLI_AUTH=' + tag('secret-value'))
   expect(scrub('DB_PASS=' + 'q7'.repeat(8)).text).toBe('DB_PASS=' + tag('secret-value'))
