@@ -10,6 +10,7 @@ const REARM = 10
 const PACE_MIN_MS = 10 * 60_000
 const EIGHTHS = ' ▏▎▍▌▋▊▉'
 const KEEP = 30
+const TOAST_MS = 10_000
 
 export const levels = (contextAt: number) => [
   { id: 'five_hour:80', kind: 'five_hour', at: 80 },
@@ -196,6 +197,18 @@ const noteLabel = (fresh: readonly Level[]) => {
   const name: Record<string, string> = { five_hour: '5h window', seven_day: '7d window', context: 'context' }
   return [...top].map(([kind, at]) => `${name[kind]} crossed ${at}%`).join(', ')
 }
+
+// The usage line the person sees. The note only asks the model to pass the warning on, and in live runs Haiku did not.
+// One line for both windows, so that a prompt never shows two.
+const usageToast = (r: MeterReading, fresh: readonly Level[], now: number) =>
+  r.limits
+    .filter(limit => fresh.some(l => l.kind === limit.kind))
+    .map(limit => {
+      const name = limit.kind === 'five_hour' ? '5-hour' : '7-day'
+      const resets = limit.resetsAt ? `, resets in ${duration(resetsIn(limit.resetsAt, now))}` : ''
+      return `${name} usage at ${Math.round(limit.percentUsed)}%${resets}`
+    })
+    .join(' · ')
 
 // Projects when a window fills, from the samples taken since its last reset; idle time counts, so it errs late, not early.
 export const pace = (list: readonly MeterSample[], kind: string, now: number) => {
@@ -631,9 +644,11 @@ export const register: Register = (on, options) => {
       const kept = stillFired(r, ids, thresholds)
       return isContextFresh && !kept.includes(contextId) ? [...kept, contextId] : kept
     })
+    let usage = ''
     if (crossed.fresh.length > 0) {
       const now = await $.clock.now()
       await update($, notes, list => [...list, { at: now, text: noteLabel(crossed.fresh) }].slice(-5))
+      usage = usageToast(r, crossed.fresh, now)
       prompt = { ...prompt, context: [...(prompt.context ?? []), note(r, crossed.fresh, now, live)] }
     }
     // Listed before it goes on: it can enter the conversation before next resolves.
@@ -655,6 +670,7 @@ export const register: Register = (on, options) => {
       await undo()
       return result
     }
+    if (usage) $.ui.toast(usage, { timeoutMs: TOAST_MS })
     if (isPerson) await update($, continues, () => 0)
     else if (taken) await update($, continues, n => n + 1)
     if (isRepl && e.turnId === undefined) unread = carried
