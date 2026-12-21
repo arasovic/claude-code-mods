@@ -21,14 +21,17 @@ Other calls: Read 12, Grep 4, Edit 3, Write 1
 The receipt is part of the report, so you see it too, wherever the Agent result shows.
 
 - Each Bash command shows its first line, cut at 120 characters. "(+N lines)" says how many lines follow it. The last 12 commands show, and "and N earlier" counts the rest.
+- A command shows as it ran. When a settings hook rewrites it, the receipt shows the rewritten command.
 - Each command has one of these marks:
   - `ok`: it ended with no error.
-  - `failed`: it ran and ended with an error exit code. A command that was stopped or timed out counts here too.
-  - `started in the background`: it still ran when the call returned. Its outcome is not recorded.
-  - `failed or refused`: the call ended in an error with no exit code. Most often the permission check refused it. The receipt does not count it as run.
-  - `denied`: a mod refused it.
+  - `failed`: it ran and ended with an error. A command that was stopped counts here too.
+  - `started in the background`: it still ran when the call returned. Its outcome is not recorded. A command that runs past its timeout moves to the background and gets this mark. With background tasks turned off, it is stopped and counts as failed.
+  - `ran (result withheld)`: it ran, and then another mod kept its result from the agent.
+  - `refused`: it did not run. The permission check, a settings hook or another mod refused it.
+  - `answered by another mod`: another mod gave the answer or the refusal in place of the command. It may not have run.
 - `Edited` lists the files that a successful Edit, Write or NotebookEdit changed: the first 15, then "and N more".
-- `Other calls` counts each other tool the agent called, the most used first. A second line counts how many of those failed or were refused, and how many a mod denied.
+- `Other calls` counts each other tool the agent called, the most used first. A second line counts how many of those failed, were refused, or ran with the result withheld. An edit that Claude Code turned down before it ran, such as one whose old text is not in the file, counts as refused.
+- A line break or control character in a command, a path or a tool name shows as a space, so none of them can add a line to the receipt.
 - The receipt covers the calls since the agent's last report. When the same agent reports again, for example after you resume it, the header says "since its last report".
 - An agent that made no calls gets one line that says so, for every end: finished, failed or stopped.
 - An agent that was already running when the mod was loaded gets a receipt that says earlier calls may be missing.
@@ -40,7 +43,7 @@ The receipt is part of the report, so you see it too, wherever the Agent result 
 - Only subagents are recorded. Calls on the main thread are not.
 - Only the first line of a command shows. A script that runs other programs counts as one command.
 - Commands show in the order they finished. Commands the agent ran at the same time can finish in another order than they started.
-- A call that another mod refuses may be missing, depending on which mod runs first.
+- A call that another mod refuses or answers may be missing, depending on which mod runs first.
 - A report that another mod takes gets no receipt. Its calls go into the agent's next receipt.
 - The record lives in memory. `/clear` and a reload of the mod drop it. An agent that you resume after that gets a receipt for its new run only.
 - There is no toast, status or option.
