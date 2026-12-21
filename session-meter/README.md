@@ -82,6 +82,7 @@ To keep the screen clear, turn off **Open the pane at start** in `/config` (the 
 ## Notes
 
 - Context percentages come from the same breakdown as `/context`, so they follow `CLAUDE_CODE_AUTO_COMPACT_WINDOW` if you set it.
+- `commitNudge` counts a commit by git's summary line or a moved HEAD, so a commit that another program makes in the same repository while Claude's command runs counts as that command's commit.
 - Usage limits show after the first model reply of a session; pace needs about 10 minutes of history in the current window.
 - Everything stays local. The pane reads Claude Code's own session data and makes no network calls.
 
