@@ -107,6 +107,8 @@ Turn it on only on a Team or Enterprise plan or with managed settings. On any ot
   - a Kubernetes Secret `data:` value whose key is not named like a secret (`tls.key`, `.dockerconfigjson`)
   - a password shorter than 8 characters, or another secret-named value shorter than 12
   - an unquoted YAML value with no digit (`password: hunterhunter`)
+  - a YAML map value whose name does not end like a secret's (`DB_PASS: …`, `REDISCLI_AUTH: …`, `SECRET_KEY_BASE: …`)
+  - a JSON `"name": "DB_PASSWORD", "value": "…"` pair, and a Kubernetes `value:` that is not on the line after its `name:`
   - a Bearer or Basic credential with no `Authorization` header name before it, or shorter than 20 characters
 - A URL credential (`?token=`, `?api_key=`, `X-Amz-Signature=`, `sig=`) is hidden in your messages too. So a signed download link you paste reaches Claude without its signature, and Claude cannot open it. Download the file yourself and give Claude its path.
 - A command that sends a variable, such as `curl "https://api.test/?t=$TOKEN"`, runs. The mod sees only the name, not the value. Env scrubbing (above) is the defense here.
