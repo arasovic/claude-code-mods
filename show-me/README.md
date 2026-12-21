@@ -39,6 +39,7 @@ Restart Claude Code and type `/show-me how does this request flow through the ap
 
 - The pane opens by itself only when the terminal is at least 144 columns wide. Below that a toast says how many diagrams are ready; `/show-me` opens the pane.
 - Images are written under `$TMPDIR/show-me/`, one folder per turn. Each render deletes the turn folders older than a day, except the ones the history still shows.
+- The browser that draws the diagrams has no network access. A diagram that loads an image or a style from a web address is drawn without it, or shows an error when it is an image node (`img:`). An error in one diagram fails every new diagram of that answer.
 - Subagent answers are ignored; only the main conversation's diagrams are drawn.
 
 ## Develop
