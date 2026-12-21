@@ -33,13 +33,19 @@ const SECRET_RULES: readonly [string, RegExp][] = [
   ['jwt',/\bey[A-Za-z0-9_-]{17,}\.ey[A-Za-z0-9_-]{17,}\.[A-Za-z0-9_-]{10,}/g],
 ]
 
+// What a listing puts before a line it shows: grep and rg (`a.txt:1:`, `a.txt:`, `HEAD:a.txt:1:`, `a.txt-3-` for a context line, a path
+// with a space only beside a line number), diff (`+`, `-`, `> `, `< `) and numbered text (`12<tab>`, bat's `12 ` and `12 │ `).
+// A path here holds no quote, brace or `=`, so code and JSON are not read as one. The last part wants a name's `=` or `:` close
+// by, so a long line costs little.
+const SHOWN_BY = String.raw`(?<shownBy>(?:(?:[^\s:"'{=]+:){1,4}|[^\s:"'{=][^\n:"'{=]*:\d+:(?:\d+:)?|(?:[^\s:"'{=][^\n:"'{=]{0,200}?-)?\d+-| ?[+-]{1,2}|[<>] |[ \t]*\d+(?:[ \t]| *[│→]))[ \t]*(?=[^\n:=]{0,120}[:=]))`
+
 // .env style: UPPER_CASE name, unquoted or quoted value, not a $reference or <placeholder>. A leading quote is a list item
 // (`"POSTGRES_PASSWORD=…",` in docker inspect). AUTH and PASS count only as the last whole word (REDISCLI_AUTH, DB_PASS),
 // so AUTHOR, BYPASS and GOOGLE_OAUTH stay; PWD needs a prefix, so the shell's PWD and OLDPWD stay.
 // Passwords are often short, so they hide from 8 characters and other secrets from 12. An opening tag may come first: the first
 // line a Monitor watch reports reaches the model as `<event>DB_PASSWORD=…`.
 const envLine = (name: string, min: number) =>
-  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?\s*["']?(?:export\s+)?(?:${name})\s*=\s*["']?)(?<value>[^\s"'#$<]{${min},})`, 'gm')
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:\s*|${SHOWN_BY})["']?(?:export\s+)?(?:${name})\s*=\s*["']?)(?<value>[^\s"'#$<]{${min},})`, 'gm')
 // code, JSON: a quoted literal assigned to a secret-shaped name
 const quotedLiteral = (name: string, min: number) =>
   new RegExp(String.raw`(?<head>["']?\b[\w.-]*(?:${name})["']?\s*[:=]\s*(["']))(?<value>[^"'\s$<{]{${min},})(?=\2)`, 'gi')
@@ -51,8 +57,8 @@ const ASSIGNMENTS = [
   quotedLiteral('secret|token|api_?key|access_?key|private_?key', 12),
   quotedLiteral('password|passwd', 8),
   // YAML: an unquoted value that runs to the end of the line. It needs a digit, and code punctuation or a dotted name
-  // (`token: getToken(a),`, `password: config.db.password1`, `token: res.tokens[0]`) means it is code.
-  /^(?<head>(?:<[\w-]+>)?[ \t]*(?:-[ \t]+)?[\w.-]*(?:secret|token|password|passwd|api_?key|access_?key|private_?key)[ \t]*:[ \t]+)(?<value>(?=\S*\d)(?![A-Za-z_]\w*(?:\.\w+)+[ \t\r]*$)[^\s(,;{[\]$<#"']{8,})(?=(?:<\/[\w-]+>)?[ \t\r]*$)/gim,
+  // (`token: getToken(a),`, `password: config.db.password1`, `token: res.tokens[0]`) or a type (`token: Uint8Array`) means it is code.
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[ \t]*|${SHOWN_BY})(?:-[ \t]+)?[\w.-]*(?:secret|token|password|passwd|api_?key|access_?key|private_?key)[ \t]*:[ \t]+)(?<value>(?=\S*\d)(?![A-Za-z_]\w*(?:\.\w+)+[ \t\r]*$|(?:(?:big)?u?int|float)\d+(?:clamped)?array\b)[^\s(,;{[\]$<#"']{8,})(?=(?:<\/[\w-]+>)?[ \t\r]*$)`, 'gim'),
   // the password in a connection URL: redis://:pass@host, postgres://user:pass@host; it runs to the last @
   /(?<head>\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)(?<value>[^\s/$<{[][^\s/]{7,})(?=@)/gi,
   // a HAR header or cookie value
@@ -69,6 +75,12 @@ const isExample = (match: string) => /example|dummy|placeholder/i.test(match)
 // A file path is where a key lives, not the key (GOOGLE_APPLICATION_CREDENTIALS=/home/me/sa.json).
 const isPath = (value: string) => /^(?:~|\.{1,2})?\/\S*\.\w+$/.test(value)
 const hideable = (value: string) => !isExample(value) && !value.includes('[secret-guard') && !isPath(value)
+// A listing shows source code line by line, and there a spaced `=` mostly sets a constant: `X_TOKEN = C.X_TOKEN`, `= TOKEN_READ |`,
+// `= Set.new([`, `= 0x80,`, `= 'oauth2-token-header'`, a URL. So a value there needs a digit and must not read as a number, a call or
+// joined words. A word is short and holds one run of digits, which a random key rarely keeps to.
+const WORD = String.raw`(?:[a-z]{1,14}(?:\d{1,5}[a-z]{0,14})?|\d{1,5}[a-z]{0,14})`
+const SHOWN_CODE = new RegExp(String.raw`^(?:(?:0x[\da-f]+|\d+)\W*$|https?:|[\w.:%]*[([{]|_*${WORD}(?:[._:-]+${WORD})+\W*$)`, 'i')
+const isShownCode = (head: string, value: string) => /\s=\s*["']?$/.test(head) && (!/\d/.test(value) || SHOWN_CODE.test(value))
 
 // Hides the known key formats.
 const scrubKeys = (text: string, rules: string[]) => {
@@ -96,8 +108,8 @@ export const scrub = (text: string): { text: string; rules: string[] } => {
   const spans = [...known.matchAll(/\[secret-guard: [a-z0-9-]+\]/g)].map(match => span(match.index, match[0].length))
   const tags = spans.length
   for (const pattern of ASSIGNMENTS) for (const match of known.matchAll(pattern)) {
-    const { head = '', value = '' } = match.groups ?? {}
-    if (hideable(value)) spans.push(span(match.index + head.length, value.length, 'secret-value'))
+    const { head = '', value = '', shownBy } = match.groups ?? {}
+    if (hideable(value) && !(shownBy && isShownCode(head, value))) spans.push(span(match.index + head.length, value.length, 'secret-value'))
   }
   for (const [rule, pattern] of project?.patterns ?? [])
     for (const match of known.matchAll(pattern)) spans.push(span(match.index, match[0].length, rule))
@@ -354,6 +366,20 @@ const FILE_TOOLS: Record<string, string> = {
 // The tools whose `command` a shell runs.
 const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell'])
 const LOCAL_WRITES = new Set(['Write', 'Edit', 'NotebookEdit'])
+
+// Every file a call opens or sends. `files` of an Artifact is a list of { path } or a map of published path to a source or { from },
+// and its sources start at `root`. A DesignSync localPath starts at a folder an earlier call named, so its own spelling is all there is.
+const filePaths = (tool: string, args: Record<string, unknown>): string[] => {
+  const entries = (value: unknown) => (value !== null && typeof value === 'object' ? Object.values(value) : []) as (Record<string, unknown> | null)[]
+  const paths: unknown[] = [args[FILE_TOOLS[tool] ?? '']].flat()
+  if (tool === 'Artifact') for (const entry of entries(args.files)) {
+    const source = typeof entry === 'string' ? entry : entry?.from ?? entry?.path
+    if (typeof source === 'string') paths.push(joinPath(typeof args.root === 'string' && args.root ? args.root : '.', source))
+  }
+  if (tool === 'Artifact' || tool === 'ArtifactData') paths.push(...entries(args.writes).map(write => write?.file_path))
+  if (tool === 'DesignSync') paths.push(...entries(args.files).map(file => file?.localPath))
+  return paths.filter(path => typeof path === 'string')
+}
 
 // A tag in a file write, a shell command (`sed -i`, `>`) or an MCP call can replace the real value. A command's description is only
 // shown, and an old_string holding a tag cannot match the file anyway, so checking every other field costs nothing.
@@ -627,11 +653,9 @@ export const register: Register = (on, options) => {
       return { deny: `secret-guard: ${reason}. ${hint}` }
     }
 
-    const field = FILE_TOOLS[e.tool]
     const budget = matchBudget()
     try {
-      for (const path of field ? [args[field]].flat() : []) {
-        if (typeof path !== 'string') continue
+      for (const path of filePaths(e.tool, args)) {
         if (sensitivePath(path, home, activePaths, budget)) return deny(BLOCKED.file, `${path} is a credential file`)
         if (await leadsToCredentialFile($, path, budget)) return deny(BLOCKED.link, `${path} leads to a credential file`)
       }
