@@ -30,13 +30,15 @@ A line just above the prompt, counting down to the expiry Claude Code reports fo
 
 The dot takes its color from your theme.
 
+Each model has its own cache. After you switch the model, the line reads `cold`, since the next message cannot read the old model's cache. Switch back before that cache expires, and the count goes on.
+
 When a request misses the cache, the line also says why. It stays until you send your next prompt; a later miss replaces it:
 
 - `● cache 4:59 · missed: expired (5 min)`
 
 Claude Code names the likely cause: `system prompt changed`, `tools changed`, `model changed`, `conversation rewritten`, `expired (1 h)` and so on. Several causes are joined with commas. When Claude Code cannot tell the cause, the line adds nothing. A request counts as a miss when it wrote more tokens to the cache than it read, and either it read none or Claude Code names other causes than before it. So a miss that still read the start of the prompt from the cache, such as after a system prompt change, shows too.
 
-Subagent requests do not count; they do not keep the main conversation's cache alive. The line clears after `/clear` and after the main conversation is compacted, since the next message writes a new cache either way. It stays empty until the next reply of the main conversation. This covers `/compact`, the automatic compaction when the context fills, and the one Claude Code runs while the session is idle. A subagent's compaction, a skipped one, or a summary prepared ahead of time leaves it running.
+Subagent requests do not count; they do not keep the main conversation's cache alive. The line clears after `/clear` and after the main conversation is compacted, since the next message writes a new cache either way. It stays empty until the next reply of the main conversation. This covers `/compact`, the automatic compaction when the context fills, and the one Claude Code runs while the session is idle. A subagent's compaction, a skipped one, a summary prepared ahead of time, or a `/compact` that was empty, cancelled or failed leaves it running.
 
 ## Stop the skipped-hook notice
 

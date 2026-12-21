@@ -46,12 +46,14 @@ test('the miss causes read plainly, without the unknown one', () => {
 // The engine under the mod: `engine.cache` is what `$.session.usage()` answers, `engine.usage` what the next request reports.
 async function setup($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) {
   const clock = mock.clock(on)
-  const engine = { cache: undefined as SessionPromptCache | undefined, usage: HIT, reads: 0 }
+  const engine = { cache: undefined as SessionPromptCache | undefined, usage: HIT as TurnUsage | null, reads: 0, model: 'opus' as string | undefined, duringStep: undefined as (() => void) | undefined }
   on('session.usage', () => {
     engine.reads += 1
     return { value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [], promptCache: engine.cache } }
   })
+  on('session.model', () => (engine.model === undefined ? { deny: 'no model' } : { value: engine.model }))
   on('turn.step', async function* () {
+    engine.duringStep?.()
     return { turnId: 't', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: engine.usage }
   })
   // Another plugin's band (next-steps) beneath this one must stay drawn.
@@ -68,7 +70,7 @@ async function setup($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) {
   await $.session.start({ cwd: '/x', surface: null, isInteractive: true })
 
   // A request that the engine served at the clock's time: the cache it holds after it expires one lifetime later.
-  const respond = async (usage: TurnUsage, cache: Partial<SessionPromptCache> = {}, agentId?: string) => {
+  const respond = async (usage: TurnUsage | null, cache: Partial<SessionPromptCache> = {}, agentId?: string) => {
     const ttl = cache.ttl ?? '5m'
     engine.usage = usage
     engine.cache = { isWarm: true, expiresAt: clock.now() + LIFETIME[ttl], ttl, ...cache }
@@ -215,6 +217,55 @@ test('a subagent request changes nothing', async ($, on) => {
   expect(await band()).toBe('● cache 4:57')
 })
 
+test('after a model switch the line is cold, and warm again after switching back', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  await respond(HIT, { recacheTokens: 9000 })
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
+
+  engine.model = 'sonnet'
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache cold · next message re-writes 9k tokens')
+  engine.model = 'opus'
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:57')
+
+  // The new model's first response starts its own count.
+  engine.model = 'sonnet'
+  await respond(WRITE, { lastMissCauses: ['model_changed'] })
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59 · missed: model changed')
+})
+
+test('a switch during a reply is cold too: the cache belongs to the model the request was sent to', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  engine.duringStep = () => (engine.model = 'sonnet')
+  await respond(HIT)
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache cold')
+})
+
+test('a request that got no response leaves the cache with the old model', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  await respond(HIT)
+  engine.model = 'sonnet'
+  await respond(null)
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache cold')
+})
+
+test('a model that cannot be read never turns the line cold', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  await respond(HIT)
+  engine.model = undefined
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
+  await respond(HIT)
+  engine.model = 'opus'
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
+})
+
 test('the desktop draws the state as the dot color', async ($, on) => {
   const { clock, respond } = await setup($, on)
   await respond(HIT)
@@ -274,6 +325,22 @@ test('/compact blanks the line even when session.compact never reaches the mod',
   await respond(HIT)
   await clock.advance(1000)
   expect(await band()).toBe('● cache 4:59')
+})
+
+test('a /compact that compacted nothing leaves the line running', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  const compact = () => $.command.run({ origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 }, command: 'compact', args: '' })
+
+  await respond(HIT, { recacheTokens: 9000 })
+  await compact()
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
+
+  // A compaction that ran takes the figure away.
+  engine.cache = { ...engine.cache!, recacheTokens: undefined }
+  await compact()
+  await clock.advance(1000)
+  expect(await band()).toBeUndefined()
 })
 
 test('skipCompactHook leaves the line to /compact', { options: { skipCompactHook: true } }, async ($, on) => {
