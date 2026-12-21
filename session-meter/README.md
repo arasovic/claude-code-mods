@@ -21,6 +21,8 @@ It also sends the model one hidden note when a threshold is crossed, and again o
 | 7d window at 80% and 90% | Warn clearly and ask before starting a large task |
 | Context at `contextAt` (60%) | When new work starts, suggest `/compact`, a fresh session, or a short handoff, whichever fits |
 
+A usage note is not repeated in the conversation that starts after a clear the mod ran itself. Your own `/clear` starts over, so the note can come once more.
+
 The note goes in as prompt context, not as a system prompt change, so the prompt cache is not invalidated. The pane lists the last five notes it sent.
 
 The context note can also arrive inside a long turn. After each tool call from the main conversation, the mod checks whether the context has passed `contextAt` and the note has not gone out yet. If so, the note goes with that tool's result, once. If the context is still past `contextAt` at your next message, that message carries the note once more, and no later one does. After a compaction neither repeats. A long turn can no longer run on to Claude Code's own auto-compact before the model hears about it. The figure is measured at the call, so the note can come one tool call after the one that filled the window. Subagent calls get no note.

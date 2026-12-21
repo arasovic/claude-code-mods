@@ -188,13 +188,16 @@ const resetSession = ($: Engine, on: On, hold?: Hold, held = new Map<string, unk
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   const tools: string[] = []
   on('tool.register', (_$, e) => (tools.push(e.name), { value: { tool: e.name } }))
-  const fill = { percent: 80 }
+  const fill: { percent: number; week?: number } = { percent: 80 }
   const step = { text: 'Here is the table.' }
   on('turn.step', async function* (_$, e) {
     if (step.text) yield { kind: 'text' as const, index: 0, text: step.text }
     return { turnId: e.turnId, index: e.index, answer: step.text, toolUses: [], stopReason: 'end_turn' as const, usage: null }
   })
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, percent: fill.percent }, rateLimits: [] } }))
+  on('session.usage', () => {
+    const rateLimits = fill.week === undefined ? [] : [{ kind: 'seven_day', percentUsed: fill.week, resetsAt: '2026-10-04T21:00:00Z' }]
+    return { value: { startedAt: 0, context: { window: 200_000, percent: fill.percent }, rateLimits } }
+  })
   let begin = () => {}
   const running = new Promise<void>(resolve => (begin = resolve))
   const wait = async (at: Hold['at']) => {
@@ -769,6 +772,24 @@ test('the message after a clear names the session folder, whether it goes out on
   await endReset($, { mode: 'clear', handoff: HANDOFF })
   await $.prompt.submit(GO_ON)
   expect(submits[1]?.context?.join('\n')).toContain('working directory /repo.')
+})
+
+test('a usage note goes out once across the mod\'s own clear, a higher level still goes out, and a full context is noted again', { options: { contextAction: 'compact-or-clear', autoOpen: false } }, async ($, on) => {
+  const { submits, fill } = resetSession($, on)
+  fill.week = 85
+  await startDesktop($, on)
+  await $.prompt.submit(GO_ON)
+  expect(submits[0]?.context?.join('\n')).toContain('7-day usage window is at 85%')
+
+  await endReset($, { mode: 'clear', handoff: HANDOFF })
+  expect(submits[1]?.text).toContain(HANDOFF.trim())
+  const afterClear = submits[1]?.context?.join('\n')
+  expect(afterClear).not.toContain('7-day usage window')
+  expect(afterClear).toContain('context window is 80% full')
+
+  fill.week = 91
+  await $.prompt.submit(GO_ON)
+  expect(submits[2]?.context?.join('\n')).toContain('7-day usage window is at 91%')
 })
 
 test('five automatic continues in a row go out; the sixth reset compacts and waits, and its step goes with the person\'s next message', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {

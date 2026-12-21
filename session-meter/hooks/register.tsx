@@ -580,11 +580,14 @@ export const register: Register = (on, options) => {
         const text = `session-meter cleared the previous conversation. The work goes on in the working directory ${cwd}. Its handoff, also saved to ${saved}:\n\n${job.handoff}`
         if (!job.limited) alone = text
         const count = await read($, continues)
+        // The account's usage does not change with a clear, so a level already noted stays noted. The context starts over.
+        const usageFired = (await read($, fired)).filter(id => !id.startsWith('context:'))
         await $.command.run({ command: 'clear' })
         // The host empties every plugin's $.state once a session ends, a /clear's included, so the step is held only
         // once the clear has run: in the conversation it started, which no other session reads. The count goes the same way.
         await update($, resume, () => (job.limited ? { carried: text } : { alone: text, carried: text }))
         await update($, continues, () => count)
+        await update($, fired, ids => [...new Set([...ids, ...usageFired])])
         if (job.limited) $.ui.toast(`session-meter: cleared; ${WAITING}`)
       }
       // The REPL's direct call and a queued /compact or /clear behind command.run both resolve once the reset has run.
