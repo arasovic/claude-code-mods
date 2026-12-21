@@ -6,8 +6,7 @@ import { cacheStatus, missCauses } from '../hooks/register'
 const BAND = { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 80, scroll: { offset: 0, bodyRows: 10 }, view: {} }
 const MIN = 60_000
 const LIFETIME = { '5m': 5 * MIN, '1h': 60 * MIN }
-const model = 'm'
-const HIT: TurnUsage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0, model }
+const HIT: TurnUsage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0, model: 'opus' }
 const WRITE: TurnUsage = { ...HIT, cache_read_input_tokens: 0, cache_creation_input_tokens: 1000 }
 // The start of the prompt still read from the cache, the rest written again.
 const PARTIAL: TurnUsage = { ...HIT, cache_read_input_tokens: 300, cache_creation_input_tokens: 1000 }
@@ -46,12 +45,25 @@ test('the miss causes read plainly, without the unknown one', () => {
 // The engine under the mod: `engine.cache` is what `$.session.usage()` answers, `engine.usage` what the next request reports.
 async function setup($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) {
   const clock = mock.clock(on)
-  const engine = { cache: undefined as SessionPromptCache | undefined, usage: HIT as TurnUsage | null, reads: 0, model: 'opus' as string | undefined, duringStep: undefined as (() => void) | undefined }
+  const engine = {
+    cache: undefined as SessionPromptCache | undefined,
+    usage: HIT as TurnUsage | null,
+    reads: 0,
+    model: 'opus' as string | undefined,
+    // The model setting as /model took it, and the permission mode.
+    setting: 'opus',
+    mode: 'default' as string | undefined,
+    // The model a request names when it is not the session's.
+    asks: undefined as string | undefined,
+    duringStep: undefined as (() => void) | undefined,
+  }
   on('session.usage', () => {
     engine.reads += 1
     return { value: { startedAt: 0, context: { window: 200_000 }, rateLimits: [], promptCache: engine.cache } }
   })
   on('session.model', () => (engine.model === undefined ? { deny: 'no model' } : { value: engine.model }))
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => (engine.mode === undefined ? { deny: 'no mode' } : { value: { value: engine.mode, version: 1 } }) as never)
+  on('config.list', () => ({ value: [{ key: 'model', value: engine.setting }] }) as never)
   on('turn.step', async function* () {
     engine.duringStep?.()
     return { turnId: 't', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage: engine.usage }
@@ -74,7 +86,7 @@ async function setup($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) {
     const ttl = cache.ttl ?? '5m'
     engine.usage = usage
     engine.cache = { isWarm: true, expiresAt: clock.now() + LIFETIME[ttl], ttl, ...cache }
-    const step = $.turn.step({ turnId: 't', index: 0, model, messageCount: 1, agentId })
+    const step = $.turn.step({ turnId: 't', index: 0, model: engine.asks ?? engine.model ?? 'opus', messageCount: 1, agentId })
     while (!(await step.next()).done);
   }
   const submit = (origin: PromptOrigin = { kind: 'composer' }) => $.prompt.submit({ text: 'next', wait: false, origin })
@@ -252,6 +264,66 @@ test('a request that got no response leaves the cache with the old model', async
   await respond(null)
   await clock.advance(1000)
   expect(await band()).toBe('● cache cold')
+})
+
+test('a skill that names its own model leaves the session cold', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  await respond(HIT)
+  await clock.advance(6 * MIN)
+  // $.session.model() still says opus, and the next message goes there.
+  engine.asks = 'sonnet'
+  await respond(WRITE)
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache cold')
+
+  engine.asks = undefined
+  await respond(WRITE)
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
+})
+
+test('a setting that runs another model in plan mode is cold when plan mode starts or ends, and counts inside it', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  for (const setting of ['opusplan', 'opusplan[1m]', 'haiku']) {
+    Object.assign(engine, { setting, model: 'sonnet', mode: 'default', asks: undefined })
+    await respond(HIT)
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache 4:59')
+
+    engine.mode = 'plan'
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache cold')
+    engine.asks = 'opus'
+    await respond(WRITE)
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache 4:59')
+
+    engine.mode = 'default'
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache cold')
+  }
+})
+
+test('plan mode that starts during a reply leaves the cache with the model the request was sent to', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  Object.assign(engine, { setting: 'opusplan', model: 'sonnet' })
+  engine.duringStep = () => (engine.mode = 'plan')
+  await respond(HIT)
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache cold')
+})
+
+test('plan mode changes nothing for any other setting, or when the mode cannot be read', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  engine.setting = 'best'
+  await respond(HIT)
+  engine.mode = 'plan'
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
+  await respond(HIT)
+  engine.mode = undefined
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
 })
 
 test('a model that cannot be read never turns the line cold', async ($, on) => {
