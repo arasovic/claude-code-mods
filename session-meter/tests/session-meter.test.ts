@@ -1,5 +1,5 @@
 import { expect, mock, test, type Engine } from 'claude-code/testing'
-import type { On, RenderSurface } from 'claude-code'
+import type { On, PromptOrigin, RenderSurface } from 'claude-code'
 
 import { braille, cells, checkReset, cross, duration, elapsed, fit, heaviest, levels, meter, note, nudge, pace, readOptions, target, tokens, toolName } from '../hooks/register'
 import type { MeterResume } from '../types'
@@ -688,14 +688,19 @@ test('a slash command sent during the compaction leaves the step to the continue
 
 const HANDOFF = 'Goal: ship the fix. '.repeat(12)
 
-// A desktop session the model clears: the handoff file is written, then the queued /clear runs.
-const startClear = async ($: Engine, on: On) => {
+// A desktop session that can write a handoff file and run a queued /clear.
+const startDesktop = async ($: Engine, on: On) => {
   on('session.id', () => ({ value: 'abcdef1234' }))
   on('session.cwd', () => ({ value: '/repo' }))
   mock.env(on, { HOME: '/home/me' })
   on('fs.write', () => ({ value: undefined }))
   await $.session.start({ cwd: '/repo', surface: null, isInteractive: false })
   await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+}
+
+// A desktop session the model clears: the handoff file is written, then the queued /clear runs.
+const startClear = async ($: Engine, on: On) => {
+  await startDesktop($, on)
   await callReset($, { mode: 'clear', handoff: HANDOFF })
 }
 
@@ -739,6 +744,144 @@ test('a module reloaded after the reset still carries the step on the next promp
   expect(submits.map(p => p.text)).toEqual(['both codes are 200'])
   expect(submits[0]?.context?.join('\n')).toContain('Its next step was: run the tests')
   expect(held.get('resume')).toBeNull()
+})
+
+// The model's reset call and the end of its turn, which runs it. `result` is what the tool told the model.
+const endReset = async ($: Engine, input: Record<string, unknown>) => {
+  const { result, isError } = await callReset($, input)
+  await $.turn.complete({ answer: 'ok', durationMs: 1_000, isAborted: false, reason: 'answer', turnId: 't' })
+  return { result: String(result), isError }
+}
+const continuing = (step: number) => `session-meter compacted the conversation. Continue: step ${step}`
+const WAITS = 'waits for the user because the work already continued on its own 5 times in a row'
+const WAITING = 'waiting for you after 5 automatic continues in a row'
+const GO_ON = { text: 'go on', wait: false, origin: { kind: 'composer' } } as const
+
+test('five automatic continues in a row go out; the sixth reset compacts and waits, and its step goes with the person\'s next message', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
+  const { compacts, submits, toasts } = resetSession($, on)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+
+  for (const step of [1, 2, 3, 4, 5]) expect((await endReset($, { mode: 'compact', next: `step ${step}` })).result).not.toContain(WAITS)
+  expect(submits.map(p => p.text)).toEqual([1, 2, 3, 4, 5].map(continuing))
+
+  const sixth = await endReset($, { mode: 'compact', next: 'step 6' })
+  expect(sixth.isError).toBeUndefined()
+  expect(sixth.result).toContain(WAITS)
+  expect(sixth.result).toContain('tell the user in one line')
+  expect(compacts).toHaveLength(6)
+  expect(compacts.at(-1)).toBe('The work continues with: step 6')
+  expect(submits).toHaveLength(5)
+  expect(toasts.at(-1)).toBe(`session-meter: compacted; ${WAITING}`)
+
+  await $.prompt.submit(GO_ON)
+  expect(submits.slice(5).map(p => p.text)).toEqual(['go on'])
+  expect(submits[5]?.context?.join('\n')).toContain('Its next step was: step 6')
+  // The message started the count again.
+  await endReset($, { mode: 'compact', next: 'step 7' })
+  expect(submits.slice(6).map(p => p.text)).toEqual([continuing(7)])
+})
+
+test('a message from the person in the middle of a run starts the count again, so five more continues go out', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
+  const { submits } = resetSession($, on)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+
+  for (const step of [1, 2, 3]) await endReset($, { mode: 'compact', next: `step ${step}` })
+  await $.prompt.submit(GO_ON)
+  for (const step of [4, 5, 6, 7, 8]) await endReset($, { mode: 'compact', next: `step ${step}` })
+  expect(submits.filter(p => p.text.includes('Continue:'))).toHaveLength(8)
+
+  await endReset($, { mode: 'compact', next: 'step 9' })
+  expect(submits.filter(p => p.text.includes('Continue:'))).toHaveLength(8)
+})
+
+test('only a message a person sent starts the count again: not a plugin, another session, a background task, a command or a meta prompt', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
+  const held = new Map<string, unknown>()
+  const { submits } = resetSession($, on, undefined, held)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  const continues = () => submits.filter(p => p.text.includes('Continue:')).length
+  // How many continues the next reset sends once `prompt` has arrived with the count at the limit.
+  const continuesAfter = async (prompt: { origin?: PromptOrigin; isMeta?: true; command?: { name: string; args: string } }) => {
+    held.set('continues', 5)
+    // The type makes `origin` required; a build that left it out must still not count as a person.
+    await $.prompt.submit({ text: 'hello', wait: false, ...prompt } as Parameters<typeof $.prompt.submit>[0])
+    const before = continues()
+    await endReset($, { mode: 'compact', next: 'step' })
+    return continues() - before
+  }
+
+  const people: PromptOrigin[] = [{ kind: 'composer' }, { kind: 'sdk' }, { kind: 'bridge' }, { kind: 'slack-ping' }]
+  for (const origin of people) expect(await continuesAfter({ origin }), origin.kind).toBe(1)
+
+  const others: PromptOrigin[] = [
+    { kind: 'plugin', name: 'other-mod' },
+    { kind: 'plugin', name: 'other-mod', asUser: true },
+    { kind: 'peer' },
+    { kind: 'peer-send-message' },
+    { kind: 'task-notification' },
+    { kind: 'scheduled-trigger' },
+    { kind: 'channel', server: 'slack' },
+    { kind: 'auto-continuation' },
+    { kind: 'unclassified' },
+  ]
+  for (const origin of others) expect(await continuesAfter({ origin }), origin.kind).toBe(0)
+  expect(await continuesAfter({ origin: { kind: 'composer' }, isMeta: true })).toBe(0)
+  expect(await continuesAfter({ origin: { kind: 'composer' }, command: { name: 'model', args: '' } })).toBe(0)
+  expect(await continuesAfter({})).toBe(0)
+})
+
+test('with compact-or-clear the count holds across the mod\'s own clear', { options: { contextAction: 'compact-or-clear', autoOpen: false } }, async ($, on) => {
+  const { submits, toasts, runs } = resetSession($, on)
+  await startDesktop($, on)
+
+  for (const step of [1, 2, 3, 4]) await endReset($, { mode: 'compact', next: `step ${step}` })
+  await endReset($, { mode: 'clear', handoff: HANDOFF })
+  expect(runs).toEqual(['/compact', '/compact', '/compact', '/compact', '/clear'])
+  expect(submits).toHaveLength(5)
+  expect(submits[4]?.text).toContain(HANDOFF.trim())
+
+  // The clear's handoff was the fifth automatic continue.
+  await endReset($, { mode: 'compact', next: 'step 6' })
+  expect(submits).toHaveLength(5)
+  expect(toasts.at(-1)).toBe(`session-meter: compacted; ${WAITING}`)
+})
+
+test('at the limit a clear still clears but sends no handoff message; the handoff goes with the next message, and the count holds across the clear', { options: { contextAction: 'compact-or-clear', autoOpen: false } }, async ($, on) => {
+  const held = new Map<string, unknown>([['continues', 5]])
+  const { submits, toasts, runs } = resetSession($, on, undefined, held)
+  await startDesktop($, on)
+
+  const cleared = await endReset($, { mode: 'clear', handoff: HANDOFF })
+  expect(cleared.result).toContain(WAITS)
+  expect(runs).toEqual(['/clear'])
+  expect(submits).toEqual([])
+  expect(toasts.at(-1)).toBe(`session-meter: cleared; ${WAITING}`)
+
+  // A note from another session takes the handoff and leaves the count alone, so the next reset still waits.
+  await $.prompt.submit({ text: 'a note from a linked session', wait: false, origin: { kind: 'peer' } })
+  expect(submits.map(p => p.text)).toEqual(['a note from a linked session'])
+  expect(submits[0]?.context?.join('\n')).toContain(HANDOFF.trim())
+  await endReset($, { mode: 'compact', next: 'step 2' })
+  expect(submits).toHaveLength(1)
+
+  await $.prompt.submit(GO_ON)
+  expect(submits[1]?.context?.join('\n')).toContain('Its next step was: step 2')
+  await endReset($, { mode: 'compact', next: 'step 3' })
+  expect(submits.at(-1)?.text).toBe(continuing(3))
+})
+
+test('at the limit a reset whose turn showed no text is refused with the same notice, and compacts and waits once the turn ends in text', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
+  const held = new Map<string, unknown>([['continues', 5]])
+  const { compacts, submits, step, toasts } = resetSession($, on, undefined, held)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+
+  step.text = ''
+  const refused = await callReset($, { mode: 'compact', next: 'step 6' })
+  expect(refused.isError).toBe(true)
+  expect(String(refused.result)).toContain(WAITS)
+  await $.turn.complete({ answer: 'Here is the table.', durationMs: 1_000, isAborted: false, reason: 'answer', turnId: 't' })
+  expect(compacts).toEqual(['The work continues with: step 6'])
+  expect(submits).toEqual([])
+  expect(toasts.at(-1)).toBe(`session-meter: compacted; ${WAITING}`)
 })
 
 const PANE = { title: 'Context', isFocused: false, bodyColumns: 40, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} } as const

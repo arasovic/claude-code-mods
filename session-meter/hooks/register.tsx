@@ -23,6 +23,13 @@ const RESET = 'context_reset'
 const RESET_TOOL = 'mcp__session-meter__context_reset'
 // After a clear the model has only the handoff, so one shorter than this cannot carry the goal, state and next step.
 const HANDOFF_MIN = 200
+// Automatic continues in a row (the mod's own Continue prompt or handoff message) before a reset waits for the person.
+const CONTINUE_LIMIT = 5
+// A message from a person: typed in the terminal, or sent from the desktop app, Remote Control or Slack. A prompt from a
+// plugin, another session, a background task or a channel is not, and neither is one that names no origin.
+const PERSON = new Set(['composer', 'sdk', 'bridge', 'slack-ping'])
+const LIMIT_NOTE = `This reset waits for the user because the work already continued on its own ${CONTINUE_LIMIT} times in a row, so tell the user in one line.`
+const WAITING = `waiting for you after ${CONTINUE_LIMIT} automatic continues in a row`
 const ACTIONS = ['suggest', 'compact', 'compact-or-clear'] as const
 export type ContextAction = (typeof ACTIONS)[number]
 
@@ -68,6 +75,9 @@ const pending = atom({ plugin: 'session-meter', key: 'pending' } as const, null 
 // `ready` only once the reset call has resolved; a prompt dequeued before that leaves the step to the separate prompt.
 // A compact that waits has no separate prompt, so its text goes only with the next prompt the user sends.
 const resume = atom({ plugin: 'session-meter', key: 'resume' } as const, null as MeterResume | null)
+// How many times in a row the mod continued the work on its own, counted when its prompt reaches the model. A message
+// from a person sets it back to 0. A /clear empties it with the rest of the state, so turn.complete writes it again.
+const continues = atom({ plugin: 'session-meter', key: 'continues' } as const, 0)
 
 // Subagent ids never change type, so one lookup per id is enough.
 const agentTypes = new Map<string, string>()
@@ -444,6 +454,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    if (e.origin && PERSON.has(e.origin.kind) && !e.isMeta && !e.command) await update($, continues, () => 0)
     // Nothing measures between a compaction and the prompt after it, so the stored reading can still be the full
     // window from before it. Measured first: a measure that throws skips the whole hook before a prompt takes the step.
     await refresh($)
@@ -452,12 +463,15 @@ export const register: Register = (on, options) => {
     // separate prompt.
     let prompt = e
     let isDropped = false
+    let isOwn = false
     if (await read($, resume))
       await update($, resume, r => {
         isDropped = false
+        isOwn = false
         prompt = e
         if (!r) return r
         if (e.origin?.kind === 'plugin' && e.text === r.alone) {
+          isOwn = true
           isDropped = r.taken === true
           return null
         }
@@ -467,6 +481,7 @@ export const register: Register = (on, options) => {
         return r.alone === undefined ? null : { ...r, taken: true as const }
       })
     if (isDropped) return { drop: 'session-meter: an earlier message already carried the next step; skipped this copy' }
+    if (isOwn) await update($, continues, n => n + 1)
     const r = await read($, reading)
     const crossed = cross(r, await read($, fired), thresholds)
     await update($, fired, () => crossed.fired)
@@ -488,21 +503,26 @@ export const register: Register = (on, options) => {
     // After a /clear no session.start runs, so the stored reading is stale until measured again.
     await refresh($)
     const pct = (await read($, reading)).context ?? 0
-    const reset = checkReset(e as unknown as Record<string, unknown>, action)
+    const checked = checkReset(e as unknown as Record<string, unknown>, action)
     if (e.agentId !== undefined) return { isError: true as const, result: 'Only the main conversation can reset its context.' }
     if (pct < contextAt) return { isError: true as const, result: `The context is only ${Math.round(pct)}% full; wait for session-meter's note.` }
-    if (typeof reset === 'string') return { isError: true as const, result: reset }
-    if (reset.mode === 'compact' && (reset.wait || !reset.next) && !isTextShown) {
+    if (typeof checked === 'string') return { isError: true as const, result: checked }
+    // A reset that would go on alone waits for the person once the work has gone on alone CONTINUE_LIMIT times in a row.
+    // The job keeps the decision, so the turn's end runs what the model was told here.
+    const isLimited = (checked.mode === 'clear' || (!!checked.next && !checked.wait)) && (await read($, continues)) >= CONTINUE_LIMIT
+    const reset: Reset = isLimited ? { ...checked, limited: true as const } : checked
+    const limit = isLimited ? ` ${LIMIT_NOTE}` : ''
+    if (reset.mode === 'compact' && (reset.wait || reset.limited || !reset.next) && !isTextShown) {
       // Told to write text and call again, a model kept writing the reply as thinking before each call (0.4.23): it
       // wrote text only in a message with no tool call. So the reset is kept and runs if the turn's last message shows text.
       await update($, pending, () => ({ ...reset, needsText: true as const }))
       return {
         isError: true as const,
-        result: 'Not run yet: this turn has no `text` block. Your reply is in a `thinking` block, which is hidden or summarized, so it cannot carry a reply. Now end your turn with your whole reply as a `text` block (the answer, any table, any question) and no tool call. The compaction then runs after your turn. Do not call context_reset again, and do not tell the user the compaction failed.',
+        result: `Not run yet: this turn has no \`text\` block. Your reply is in a \`thinking\` block, which is hidden or summarized, so it cannot carry a reply. Now end your turn with your whole reply as a \`text\` block (the answer, any table, any question) and no tool call. The compaction then runs after your turn.${limit} Do not call context_reset again, and do not tell the user the compaction failed.`,
       }
     }
     await update($, pending, () => reset)
-    return { result: `The ${reset.mode} runs when this turn ends. If your visible reply left out anything you meant to tell the user, write it now. Then end your turn with one short line.` }
+    return { result: `The ${reset.mode} runs when this turn ends.${limit} If your visible reply left out anything you meant to tell the user, write it now. Then end your turn with one short line.` }
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -524,7 +544,7 @@ export const register: Register = (on, options) => {
     let alone: string | undefined
     try {
       if (job.mode === 'compact') {
-        const isWaiting = job.wait || !job.next
+        const isWaiting = job.wait || job.limited || !job.next
         $.ui.toast(isWaiting ? 'session-meter: compacting' : 'session-meter: compacting, then continuing')
         const instructions = !job.next ? undefined : job.wait ? `Keep in mind for the user's next message: ${job.next}` : `The work continues with: ${job.next}`
         // A compact that waits sends no prompt of its own: its notes go only with the user's next message.
@@ -536,8 +556,9 @@ export const register: Register = (on, options) => {
             alone: `session-meter compacted the conversation. Continue: ${job.next}`,
             carried: `session-meter compacted the conversation just before this message. Its next step was: ${job.next}\nHandle this message first, then go on with that step if it still applies.`,
           }
-          alone = armed.alone
-          await update($, resume, () => armed)
+          // Past the limit the step has no prompt of its own and goes with the person's next message, as in a wait.
+          if (!job.limited) alone = armed.alone
+          await update($, resume, () => (job.limited ? { carried: armed.carried } : armed))
         }
         // A queued /compact reports no veto, so only the REPL's direct call can come back skipped.
         // It runs bare: its arguments would stay in the conversation, shown and sent beside the Continue that
@@ -550,16 +571,19 @@ export const register: Register = (on, options) => {
           $.ui.toast(`session-meter: compaction skipped: ${skip}`)
           return result
         }
-        if (isWaiting) $.ui.toast('session-meter: compacted; waiting for you')
+        if (isWaiting) $.ui.toast(job.limited ? `session-meter: compacted; ${WAITING}` : 'session-meter: compacted; waiting for you')
       } else {
         saved = await saveHandoff($, job.handoff)
         $.ui.toast(`session-meter: clearing; handoff saved to ${saved}`)
         const text = `session-meter cleared the previous conversation. Its handoff, also saved to ${saved}:\n\n${job.handoff}`
-        alone = text
+        if (!job.limited) alone = text
+        const count = await read($, continues)
         await $.command.run({ command: 'clear' })
         // The host empties every plugin's $.state once a session ends, a /clear's included, so the step is held only
-        // once the clear has run: in the conversation it started, which no other session reads.
-        await update($, resume, () => ({ alone: text, carried: text }))
+        // once the clear has run: in the conversation it started, which no other session reads. The count goes the same way.
+        await update($, resume, () => (job.limited ? { carried: text } : { alone: text, carried: text }))
+        await update($, continues, () => count)
+        if (job.limited) $.ui.toast(`session-meter: cleared; ${WAITING}`)
       }
       // The REPL's direct call and a queued /compact or /clear behind command.run both resolve once the reset has run.
       // No hook of ours can tell: the host does not run them for an event raised beneath our own pending call.
