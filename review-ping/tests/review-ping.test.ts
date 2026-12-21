@@ -6,9 +6,10 @@ const BIG = '[main 1a2b3c4] Add the parser\n 2 files changed, 31 insertions(+), 
 const SMALL = '[main 5d6e7f8] Fix a typo\n 1 file changed, 1 insertion(+), 1 deletion(-)\n'
 
 // Bash prints `state.stdout`; every other tool succeeds. The toasts shown.
-// The session repo is `state.root` (none when null). Git answers from `state.head`, with `state.numstat` for `git show`; a Bash call moves HEAD to `state.after` when that is set.
+// The session repo is `state.root` (none when null). Git answers from `state.head` ('' is a repo with no commit, exit 1), with `state.numstat` for `git show`; a Bash call moves HEAD to `state.after` when that is set.
+// `state.failNext` makes the next HEAD lookup throw or exit with that code.
 function setup(...[$, on]: Parameters<TestBody>) {
-  const state = { stdout: BIG, toasts: [] as string[], root: null as string | null, head: '', after: undefined as string | undefined, numstat: '', isGitDown: false, gitCalls: [] as string[] }
+  const state = { stdout: BIG, toasts: [] as string[], root: null as string | null, head: '', after: undefined as string | undefined, numstat: '', isGitDown: false, failNext: undefined as 'throw' | number | undefined, gitCalls: [] as string[] }
   const git = (exitCode: number, stdout = '') => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
   on('tool.call', (_$, e) => {
     if (e.tool === 'Bash' && state.after !== undefined) state.head = state.after
@@ -18,7 +19,13 @@ function setup(...[$, on]: Parameters<TestBody>) {
   on('process.run', (_$, e) => {
     state.gitCalls.push(e.argv.slice(1).join(' '))
     if (state.isGitDown) throw new Error('git is not installed')
-    if (e.argv[2] === 'HEAD') return state.head ? git(0, state.head + '\n') : git(128)
+    if (e.argv[1] === 'rev-parse') {
+      const fail = state.failNext
+      state.failNext = undefined
+      if (fail === 'throw') throw new Error('git crashed')
+      if (fail !== undefined) return git(fail)
+      return state.head ? git(0, state.head + '\n') : git(1)
+    }
     return git(0, state.numstat)
   })
   on('ui.toast', (_$, e) => (state.toasts.push(e.text), { value: undefined }))
@@ -96,7 +103,7 @@ test('a quiet commit of 30 or more lines is seen by the new HEAD', async ($, on)
   state.numstat = numstat('30\t4\tsrc/a.ts', '6\t0\tsrc/b.ts')
   expect(await run('git add -A && git commit -q -m "feat: add sample"')).toEqual([note('abc1234', 40)])
   expect(state.toasts).toEqual(['commit abc1234 changed 40 lines with no review; Claude was asked to review it'])
-  expect(state.gitCalls).toEqual(['rev-parse HEAD', 'rev-parse HEAD', `show --numstat --format=%h ${'b'.repeat(40)}`])
+  expect(state.gitCalls).toEqual(['rev-parse --verify -q HEAD', 'rev-parse --verify -q HEAD', `show --numstat --format=%h ${'b'.repeat(40)}`])
 })
 
 test('a quiet root commit is seen, and a quiet commit under 30 lines is not', async ($, on) => {
@@ -123,6 +130,22 @@ test('a commit that failed or did nothing leaves HEAD where it was and gets no n
   // No HEAD before and none after: a first commit that failed.
   state.head = ''
   expect(await run('git commit -q -m "first"')).toBeUndefined()
+  expect(state.gitCalls.some(call => call.startsWith('show'))).toBe(false)
+  expect(state.toasts).toHaveLength(0)
+})
+
+test('a failed HEAD lookup before the call is no proof of a commit', async ($, on) => {
+  const { state, run } = setup($, on)
+  state.stdout = ''
+  state.root = '/repo'
+  state.head = 'a'.repeat(40)
+  state.after = 'b'.repeat(40)
+  state.numstat = numstat('40\t0\tsrc/a.ts')
+  state.failNext = 'throw'
+  expect(await run('git commit -q -m x')).toBeUndefined()
+  state.head = 'a'.repeat(40)
+  state.failNext = 128
+  expect(await run('git commit -q -m x')).toBeUndefined()
   expect(state.gitCalls.some(call => call.startsWith('show'))).toBe(false)
   expect(state.toasts).toHaveLength(0)
 })
