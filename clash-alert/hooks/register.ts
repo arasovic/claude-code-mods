@@ -78,11 +78,53 @@ export async function makeLabel(line: string, redact: (text: string) => Promise<
   return chars.length > MAX_LABEL ? `${chars.slice(0, MAX_LABEL - 1).join('')}…` : masked
 }
 
-// Pasted blocks and comments, such as the desktop's "<!-- reply 1 -->", are markup the app adds.
-const ADDED = /<pasted_content\b[\s\S]*?<\/pasted_content[^>]*>|<!--[\s\S]*?-->/g
-// The tags a line opens with, and the closing ones it ends with.
-const OUTER_TAGS = /^(?:\s*<\/?[a-z][^>]*>)+|(?:<\/[a-z][^>]*>\s*)+$/gi
-const firstLine = (text: string) => text.replace(ADDED, '\n').split('\n').map(line => line.replace(OUTER_TAGS, '').trim()).find(Boolean) ?? ''
+// The prompt waits for the label, and a paste can hold anything: the code below reads each character of this start a fixed number of times.
+const MAX_SCAN = 100_000
+// What opens a block that the app adds: a comment such as the desktop's "<!-- reply 1 -->", a paste, a reminder, or the file open in the IDE.
+const ADDED = /<!--|<(pasted_content|system-reminder|ide_\w+)\b/g
+const TAG = /^<\/?[a-z]/i
+const CLOSING_TAG = /^<\/[a-z]/i
+
+// The line without the tags it opens with and the closing ones it ends with.
+function typedPart(line: string) {
+  let from = 0
+  let to = line.length
+  const isSpace = (at: number) => /\s/.test(line.charAt(at))
+  for (;;) {
+    while (from < to && isSpace(from)) from++
+    const end = TAG.test(line.slice(from, from + 3)) ? line.indexOf('>', from) : -1
+    if (end < 0) break
+    from = end + 1
+  }
+  for (;;) {
+    while (to > from && isSpace(to - 1)) to--
+    const open = line.charAt(to - 1) === '>' ? line.lastIndexOf('</', to) : -1
+    if (open < from || !CLOSING_TAG.test(line.slice(open, open + 3)) || line.indexOf('>', open) !== to - 1) break
+    to = open
+  }
+  return line.slice(from, to)
+}
+
+export function firstLine(text: string) {
+  // The cut falls between lines, so no line ends in half a key.
+  const lineEnd = text.length > MAX_SCAN ? text.lastIndexOf('\n', MAX_SCAN) : -1
+  const start = text.slice(0, lineEnd > 0 ? lineEnd : MAX_SCAN)
+  for (let at = 0; at < start.length; ) {
+    ADDED.lastIndex = at
+    const block = ADDED.exec(start)
+    for (const line of start.slice(at, block?.index).split('\n')) {
+      const typed = typedPart(line)
+      if (typed) return typed
+    }
+    if (!block) break
+    // A block that is not closed runs to the end: what follows its start may be a paste.
+    const close = start.indexOf(block[1] ? `</${block[1]}` : '-->', ADDED.lastIndex)
+    const end = close < 0 ? -1 : start.indexOf('>', close)
+    if (end < 0) break
+    at = end + 1
+  }
+  return ''
+}
 
 const isTyped = (e: PromptSubmitInput) => !e.command && !e.isMeta && USER_ORIGINS.has(e.origin.kind) && !SHELL.test(e.text)
 
@@ -167,7 +209,8 @@ export const register: Register = on => {
       const clashes = findClashes(others, path, now).filter(c => !state.warned.has(warning(c)))
       if (clashes.length === 0) return r
       for (const clash of clashes) {
-        state.warned.add(warning(clash))
+        // A refused permission is an error too. An edit that did not go through is tried again, and the next try needs the note.
+        if (!r.isError) state.warned.add(warning(clash))
         $.ui.toast(toastText(clash, now), { timeoutMs: TOAST_MS })
       }
       return { ...r, context: [...(r.context ?? []), noteText(clashes, now, r.isError === true)] }

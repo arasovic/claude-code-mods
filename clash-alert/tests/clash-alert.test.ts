@@ -1,7 +1,7 @@
 import type { On, PromptOrigin, SessionEndReason } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { findClashes, isStale, makeLabel, noteText, parseEntry, recentFiles, toastText, type Entry } from '../hooks/register'
+import { findClashes, firstLine, isStale, makeLabel, noteText, parseEntry, recentFiles, toastText, type Entry } from '../hooks/register'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
@@ -191,6 +191,10 @@ test('a failed edit gets the note but is not recorded, and a refused call gets n
   s.result = 'ok'
   expect((await s.edit(USER)).context).toHaveLength(1)
   expect(s.own()!.files).toEqual({ [USER]: NOW })
+
+  // Nor did the failed one for CART: a refused permission looks the same. The edit that goes through is told once.
+  expect((await s.edit(CART)).context?.[0]).toContain(TAIL)
+  expect((await s.edit(CART)).context).toBeUndefined()
 })
 
 test('keys older than 24 hours are dropped, and fresher ones are kept', async ($, on) => {
@@ -306,6 +310,43 @@ test('the label skips the markup around what the person typed', async ($, on) =>
   expect(await label('<task>Fix the login bug</task>')).toBe('Fix the login bug')
   expect(await label('Center the <Button> when 1 < 2')).toBe('Center the <Button> when 1 < 2')
   expect(await label('<pasted_content>only a paste</pasted_content>')).toBe('')
+  expect(await label('<ide_opened_file>The user opened /x/plan.md.</ide_opened_file>\nFix the login bug')).toBe('Fix the login bug')
+  expect(await label('<ide_selection>The user selected:\nconst a = 1\n</ide_selection>Fix the login bug')).toBe('Fix the login bug')
+  expect(await label('<system-reminder>\nToday is Monday.\n</system-reminder>\n\nFix the login bug')).toBe('Fix the login bug')
+})
+
+test('the first line is what the person typed around the blocks and tags', () => {
+  expect(firstLine('Look at <!-- a --> this')).toBe('Look at')
+  expect(firstLine(' <!-- a --><!-- b --> <a><b>Fix</b> the bug</a> </b> ')).toBe('Fix</b> the bug')
+  expect(firstLine('</div> is missing')).toBe('is missing')
+  expect(firstLine('a </b')).toBe('a </b')
+  expect(firstLine('<T is not closed')).toBe('<T is not closed')
+  expect(firstLine('1 > 0 </ 2>')).toBe('1 > 0 </ 2>')
+  expect(firstLine('Why </a> b>')).toBe('Why </a> b>')
+  expect(firstLine('<br></br>')).toBe('')
+  // What follows the start of a block that is not closed may be the paste itself.
+  expect(firstLine('<pasted_content id="1">\nlog line')).toBe('')
+  expect(firstLine('Fix this\n<pasted_content id="1">\nlog line')).toBe('Fix this')
+})
+
+test('a long prompt is read up to a line end, and a long first line is still a label', () => {
+  const paste = (length: number) => `<!--${'x'.repeat(length)}-->\n`
+  expect(firstLine(paste(90_000) + 'Fix the bug\n' + 'x'.repeat(50_000))).toBe('Fix the bug')
+  // The key would be cut in half here.
+  expect(firstLine(paste(99_970) + 'ghp_' + 'k'.repeat(36))).toBe('')
+  expect(firstLine('Fix ' + 'x'.repeat(200_000)).slice(0, 10)).toBe('Fix xxxxxx')
+})
+
+test('a hostile megabyte does not hold the prompt', () => {
+  const shapes = ['<!--', '</a', '</a>', '<a>', '<pasted_content', '<pasted_content ', '<pasted_content</pasted_content ', '<a <a', '<!-->', '<ide_a></ide_a', ' ', '\n', '<', '</a>x', '<ide_']
+  for (const shape of shapes) {
+    const many = shape.repeat(Math.ceil(1_000_000 / shape.length))
+    for (const text of [many, `Fix this\n${many}`, `${many} x`, `x ${many}`, `<${many}>`]) {
+      const started = performance.now()
+      firstLine(text)
+      expect(performance.now() - started, JSON.stringify(text.slice(0, 40))).toBeLessThan(250)
+    }
+  }
 })
 
 test('the label is masked, and empty when masking fails', async ($, on) => {

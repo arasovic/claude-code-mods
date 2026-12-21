@@ -20,10 +20,10 @@ cart.ts was also edited 5 min ago in another session: Fix the login bug
 
 - It covers Edit, Write and NotebookEdit, on the main thread and in subagents.
 - The note and the toast go out once for each edit of the other session. Your later edits of the file send nothing, until that session edits it again. When several sessions edited the file, one note names them all, and each gets a toast.
-- The note goes out even when your edit fails. A failed edit often means the file changed since Claude read it, so this note asks Claude to read the file again before it edits.
-- A call that was refused gets no note. The next try gets it.
+- The note goes out even when your edit fails or the permission check refuses it. A failed edit often means the file changed since Claude read it, so this note asks Claude to read the file again before it edits. The next try gets the note and the toast again, until an edit goes through.
+- A call that another mod refused may get no note. The next try gets it.
 - Only successful edits are recorded. A failed or refused edit changed nothing.
-- A session is named by the first line of the first prompt you typed in it, cut to 40 characters, with credentials masked. Pasted blocks and the tags around the text are left out. Slash commands, `!` shell commands and prompts that tools, hooks or other sessions send do not count. Without a name, the note and the toast give the session's folder.
+- A session is named by the first line of the first prompt you typed in it, cut to 40 characters, with credentials masked. Pasted blocks, reminders, the notes an IDE adds and the tags around the text are left out. Only the first 100,000 characters of a prompt are read for the name. Slash commands, `!` shell commands and prompts that tools, hooks or other sessions send do not count. Without a name, the note and the toast give the session's folder.
 
 ## What it stores
 
