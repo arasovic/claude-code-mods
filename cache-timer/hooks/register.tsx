@@ -7,6 +7,9 @@ const TTL_MS = { '5m': 300_000, '1h': 3_600_000 }
 // Typed at the terminal, over Remote Control, or in an SDK host such as the desktop app.
 const USER_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 
+// The model settings that run another model in plan mode. $.session.model() names the one outside it.
+const PLAN_SWAPS = new Set<unknown>(['opusplan', 'opusplan[1m]', 'haiku'])
+
 const MISS_LABELS: Readonly<Record<string, string>> = {
   system_prompt_changed: 'system prompt changed',
   tools_changed: 'tools changed',
@@ -48,13 +51,25 @@ export function cacheStatus(now: number, cache: SessionPromptCache | undefined, 
 
 // The engine moves the expiry with every request, so this is a reading and the clock does the counting.
 let snapshot: SessionPromptCache | undefined
-// The session's model when the request behind the snapshot went out, as $.session.model() spells it.
+// The model that the request behind the snapshot went to, as $.session.model() spells it, or the setting that chose it in plan mode.
 let snapshotModel: string | undefined
 let missed: string | undefined
 let shown: Status | undefined
 
+// The setting that names another model than $.session.model(), while plan mode is on.
+async function planSwap($: EngineInterface) {
+  try {
+    if ((await $.state.get({ plugin: 'engine', key: 'mode' })).value !== 'plan') return undefined
+    const setting = (await $.config.list()).find(row => row.key === 'model')?.value
+    return PLAN_SWAPS.has(setting) ? String(setting) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 async function tick($: EngineInterface) {
-  const [now, model] = await Promise.all([$.clock.now(), $.session.model().catch(() => undefined)])
+  const [now, swap, sessionModel] = await Promise.all([$.clock.now(), planSwap($), $.session.model().catch(() => undefined)])
+  const model = swap ?? sessionModel
   // Each model has a cache of its own. The engine still calls the old one warm after a switch, but the next message cannot read it.
   const isSwitched = model !== undefined && snapshotModel !== undefined && model !== snapshotModel
   const status = cacheStatus(now, snapshot && isSwitched ? { ...snapshot, isWarm: false } : snapshot, missed)
@@ -75,8 +90,9 @@ export const register: Register = (on, options) => {
     // A subagent's requests carry their own prefix; only the main thread's keep its cache alive.
     if (e.agentId !== undefined) return yield* next(e)
     const before = snapshot
-    // Read before the request: a switch during the reply leaves this request's cache with the model it was sent to.
-    const model = await $.session.model().catch(() => undefined)
+    // The request's own model: a skill can name another one than the session's, for its turn alone.
+    // Plan mode is read before the request, since it can start during the reply.
+    const model = (await planSwap($)) ?? e.model
     const result = yield* next(e)
     const cache = (await $.session.usage()).promptCache
     if (cache !== undefined) snapshot = cache
