@@ -14,6 +14,44 @@ Keeps secrets out of the conversation. API keys and private keys are hidden befo
 - **Checks an env file without showing it.** Claude can call the `env_check` tool to ask whether `.env` or another env file sets a variable. The answer is `set`, `empty` or `missing`. It also says when the template, such as `.env.example`, does not list the name. The tool reads the file, but Claude never sees a value or its length. When the mod blocks a read or a command, the refusal names the tool.
 - **Shows a status light.** 🟢 nothing seen, 🟡 something was hidden, 🔴 something was blocked. `env scrub off` means Claude Code still passes your environment variables to the commands it runs (see below).
 - **Shows what it caught with `/secret-guard`.** The view gives the totals, the blocks and hides grouped by tool and kind (`Bash · secret command: 2`, `Read · aws-key: 1`), and the last 10 events with their local time. It never shows a command, a path or a value, because those can hold the secret. The counts start over when the mod reloads. The answer is for you alone: Claude does not read it.
+- **Takes your project's own rules.** A project lists extra credential files and secret formats in `.claude/secret-guard.json`. They only add to the built-in rules (see below).
+
+## Add project rules
+
+Put a file named `.claude/secret-guard.json` in the project folder. Commit it, and everyone who clones the project gets the same rules.
+
+```json
+{
+  "files": ["deploy/*.pem", "*.vault"],
+  "patterns": { "acme-token": { "prefix": "acme_", "chars": "alnum", "length": 32 } }
+}
+```
+
+- `files` lists credential files by glob. The mod treats a match like a `.env` file: Claude cannot read, edit or write it, a command that names it does not run, a link to it is followed and blocked, and `@` does not attach it.
+- `patterns` maps a name to a secret format: a fixed start and a run of characters. A match is hidden as `[secret-guard: acme-token]` everywhere the built-in formats are hidden: tool results, your messages, and the rows in the transcript. A call that would send a match is refused, and so is a call that would write the tag back into a file. A project pattern also hides a value that holds "example", which a built-in format leaves.
+
+A pattern has three fields:
+
+- `prefix` is the text every token starts with, 3 to 40 characters, matched exactly (the case counts) and with no special meaning for any character in it. It cannot hold a line break.
+- `chars` is the set the rest of the token is made of: `alnum` (A-Z, a-z, 0-9), `hex` (0-9, a-f, A-F), `base64` (A-Z, a-z, 0-9, `+`, `/`, `=`), `base64url` (A-Z, a-z, 0-9, `_`, `-`) or `word` (A-Z, a-z, 0-9, `_`).
+- `length` is how many of those characters follow the prefix: a number from 8 to 200, or `[min, max]` in the same range. The mod hides as many as it finds, up to the largest length. In a longer token the part past the largest length stays visible, so give the full length.
+
+How a glob matches a path (the case is ignored):
+
+- A glob with no `/` matches a file name in any folder. `*.vault` matches `a.vault` and `x/y/a.vault`.
+- A glob with a `/` matches that path at the end of a path, from a folder boundary. `deploy/*.pem` matches `deploy/a.pem`, `./deploy/a.pem` and `/home/me/app/deploy/a.pem`. It does not match `mydeploy/a.pem` or `deploy/sub/a.pem`. A glob that starts with `/` matches from the root.
+- `*` and `?` stay within one folder name. A folder name that is `**` spans any number of folders: `conf/**/*.pem` matches `conf/a.pem` and `conf/x/y/a.pem`. Inside a longer name, `**` acts like `*`. A trailing `/` means everything below the folder.
+
+The file can only add. It cannot turn off or narrow a built-in rule, whatever it holds. The mod reads two keys, `files` and `patterns`. Any other key is ignored and reported. A pattern name has 1 to 40 characters from `a-z`, `0-9` and `-`, starts with a letter or a digit, and cannot be the name of a built-in rule.
+
+The rules cannot slow the guard down. A glob is matched folder by folder, and a pattern is a fixed start followed by one bounded run of characters, with no free regular expression. A glob has at most 200 characters and a run at most 200, so the work for both grows in step with the length of the path or the text, however the file is written.
+
+Limits:
+
+- The file is at most 64 KB, with at most 50 globs and 20 patterns. A glob has at most 200 characters.
+- A bad entry (a wrong type, a glob of only wildcards, a pattern with a missing or wrong field, a pattern written as a regular expression, a taken name) is skipped alone. An unknown key inside a pattern is ignored and reported. Bad JSON, a file over 64 KB or a file that cannot be read skips the whole file. The built-in rules stay on in every case.
+- One toast at the start of the session names the file and what was skipped. It gives the key name or the position, never the text of an entry. The `/secret-guard` view shows a line with the number of rules loaded, then the skipped entries.
+- The mod reads the file when the session starts, and again when the mod itself reloads, for example after an update. An edit to the file applies in the next session: `/reload-plugins` reloads only the mods that changed, and in the terminal `/clear` keeps the rules read at the start.
 
 ## Turn on env scrubbing too
 
