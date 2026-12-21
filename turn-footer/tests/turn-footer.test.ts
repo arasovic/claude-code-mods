@@ -189,3 +189,54 @@ test('a background agent that runs on into the next turn is not counted there', 
   await end('t3')
   expect((await draw($, 'desktop', 40)).texts).toEqual(['2 tools'])
 })
+
+test('an agent whose start the mod did not hear counts only in the turn it is first heard in', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  // The mod was loaded again while the agent ran.
+  await begin('t1')
+  await request('a1')
+  await end('t1')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 agent', '1 request', '110 in  5 out', 'cache 91%'])
+
+  await begin('t2')
+  await request()
+  await read(5, 'a1')
+  await request('a1')
+  await end('t2')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 request', '110 in  5 out', 'cache 91%'])
+})
+
+test('a forked skill that the person types counts from zero, with the agents it starts', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  await begin('t1')
+  await read(3)
+  await end('t1')
+  for (const fork of ['f1', 'f2']) {
+    await begin(fork, fork)
+    await request(fork)
+    await begin(`${fork}-s`, `${fork}-a`)
+    await read(2, `${fork}-a`)
+    await end(`${fork}-s`, `${fork}-a`)
+    await read(1, fork)
+    expect((await draw($, 'desktop', 40, true)).texts).toEqual(['3 tools', '1 agent', '1 request', '110 in  5 out', 'cache 91%'])
+    await end(fork, fork)
+  }
+  // Its end is no finished turn.
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['3 tools'])
+})
+
+test('an agent that starts and ends inside a turn neither resets nor finishes it, also right after a reload', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  // No turn.start of the running main turn: the mod was loaded inside it.
+  await read(3)
+  await begin('s1', 'a1')
+  await request('a1')
+  await end('s1', 'a1')
+  await begin('s2', 'a2')
+  await request('a2')
+  const all = ['3 tools', '2 agents', '2 requests', '220 in  10 out', 'cache 91%']
+  expect((await draw($, 'desktop', 40, true)).texts).toEqual(all)
+  expect((await draw($, 'desktop', 40)).kept).toBe(true)
+  await end('t1')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(all)
+})

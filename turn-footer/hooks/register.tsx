@@ -76,18 +76,28 @@ const pack = (parts: Part[], width: number) => {
 
 export const register: Register = on => {
   // The turn each agent started in. An agent that runs on into a later turn is no part of that turn's counts.
+  // An agent that the mod did not hear start, as after a reload, belongs to the turn it is first heard in.
   let turn = 0
   const startedIn = new Map<string, number>()
-  const isLate = (agentId: string | undefined) => agentId !== undefined && (startedIn.get(agentId) ?? turn) !== turn
+  const isLate = (agentId: string | undefined) => {
+    if (agentId === undefined) return false
+    if (!startedIn.has(agentId)) startedIn.set(agentId, turn)
+    return startedIn.get(agentId) !== turn
+  }
+  // Whether the turn still runs, and the agent that opened it: none for a main turn. After a reload a main turn may be running.
+  let isOpen = true
+  let opener: string | undefined
 
   on('turn.start', async ($, e, next) => {
-    // A subagent's run is a turn of its own, inside the main turn that these counts are for.
-    if (e.agentId !== undefined) {
-      startedIn.set(e.agentId, turn)
-      return next(e)
+    // A subagent's run is a turn of its own, inside the main turn that these counts are for. A forked skill that the person types
+    // has no main turn, so its agent opens the counts.
+    if (e.agentId === undefined || !isOpen) {
+      turn++
+      isOpen = true
+      opener = e.agentId
+      await update($, live, () => EMPTY)
     }
-    turn++
-    await update($, live, () => EMPTY)
+    if (e.agentId !== undefined) startedIn.set(e.agentId, turn)
     return next(e)
   })
 
@@ -129,6 +139,7 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId === opener) isOpen = false
     // A subagent's run is a turn of its own; its steps already counted toward the main turn.
     if (e.agentId === undefined) {
       const stats = await read($, live)
