@@ -75,7 +75,18 @@ const pack = (parts: Part[], width: number) => {
 }
 
 export const register: Register = on => {
+  // The turn each agent started in. An agent that runs on into a later turn is no part of that turn's counts.
+  let turn = 0
+  const startedIn = new Map<string, number>()
+  const isLate = (agentId: string | undefined) => agentId !== undefined && (startedIn.get(agentId) ?? turn) !== turn
+
   on('turn.start', async ($, e, next) => {
+    // A subagent's run is a turn of its own, inside the main turn that these counts are for.
+    if (e.agentId !== undefined) {
+      startedIn.set(e.agentId, turn)
+      return next(e)
+    }
+    turn++
     await update($, live, () => EMPTY)
     return next(e)
   })
@@ -92,14 +103,14 @@ export const register: Register = on => {
       return result
     } finally {
       if (main) await update($, running, list => list.filter(t => t.id !== id))
-      await update($, live, s => ({ ...s, tools: s.tools + 1, failed: s.failed + (ok ? 0 : 1) }))
+      if (!isLate(e.agentId)) await update($, live, s => ({ ...s, tools: s.tools + 1, failed: s.failed + (ok ? 0 : 1) }))
     }
   })
 
   on('turn.step', async function* ($, e, next) {
     const result = yield* next(e)
     const usage = result.usage
-    if (usage) {
+    if (usage && !isLate(e.agentId)) {
       try {
         const agent = e.agentId
         await update($, live, s => ({
