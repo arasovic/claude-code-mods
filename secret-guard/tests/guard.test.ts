@@ -1,4 +1,4 @@
-import { expect, test, type Engine } from 'claude-code/testing'
+import { expect, mock, test, type Engine } from 'claude-code/testing'
 
 import { scrub, scrubDeep, secretCommand, sensitivePath, statusText, withheld, writesPlaceholder } from '../hooks/register'
 
@@ -43,6 +43,37 @@ test('env lines and quoted literals hide only the value', () => {
   expect(scrub('DB_PASSWORD=hunter2hunter2\nPORT=3000').text).toBe(`DB_PASSWORD=${tag('secret-value')}\nPORT=3000`)
   expect(scrub('export API_KEY="abcdefghijkl123"').text).toBe(`export API_KEY="${tag('secret-value')}"`)
   expect(scrub(`{"client_secret": "abcdefghijklmnop"}`).text).toBe(`{"client_secret": "${tag('secret-value')}"}`)
+})
+
+// What grep, rg, git grep, diff and numbered text put before a line.
+const SHOWN_BY = [
+  'sample.txt:1:', 'sample.txt:', '12:', 'HEAD:sample.txt:1:', 'sample.txt:1:4:', 'C:\\w\\sample.txt:1:', 'my dir/sample.txt:3:', 'sample.txt-3-', 'my dir/sample.txt-3-', '3-',
+  '+', '-', '++', ' +', '> ', '< ', '     1\t', '12\t', '    12→', '  12 ', '  12   │ ',
+]
+
+test('a value is hidden behind what grep, diff and numbered text put before a line', () => {
+  const pw = 'hunter2' + 'hunter2x'
+  for (const before of SHOWN_BY) for (const [head, tail] of [['DB_PASSWORD=', ''], ['DB_PASSWORD = ', ''], ['export API_TOKEN=', ''], ['  password: ', ''], ['- api_key: ', '\r']])
+    expect(scrub(`context\n${before}${head}${pw}${tail}\n${before}PORT=3000`).text).toBe(`context\n${before}${head}${tag('secret-value')}${tail}\n${before}PORT=3000`)
+})
+
+test('source code stays readable behind what grep, diff and numbered text put before a line', () => {
+  for (const before of SHOWN_BY) for (const line of [
+    'WLAN_CMD_EXTERNAL_TOKEN = C.NL80211_CMD_EXTERNAL_TOKEN',
+    'TOKEN_READ = STANDARD_RIGHTS_READ | TOKEN_QUERY',
+    'TYPE_WEB_PASSWORD = 0x000000e0,',
+    'PASSWORD_HASH_ROUNDS = 1000000000',
+    'EMVSPASSWORD = Errno(169)',
+    'LAMBDA_TOKENS = Set.new([:lambda2])',
+    "TOKEN_HEADER_KEY = 'oauth2-token-header'",
+    "GOOGLE_TOKEN_URI = 'https://oauth2.example.test/token'",
+    'API_TOKEN = os.environ.get("API_TOKEN_2")',
+    'const token = getTokenFromHeader2(request)',
+    '  token: Uint8Array',
+    '  token: getToken(12345678),',
+    '  password: config.db.password1',
+    'if (x) y = { a: 1, token: string2 }',
+  ]) expect(scrub(`${before}${line}`).text).toBe(`${before}${line}`)
 })
 
 test('names ending in AUTH or PASS hide their value', () => {
@@ -438,4 +469,29 @@ test('a tool that opens or sends a file is refused for a credential file, in a l
   }
   // A search with no path stays in the project.
   expect((await $.tool.call({ tool: 'Grep', pattern: 'x' } as never)).deny).toBeUndefined()
+})
+
+test('a credential file in a nested file field is refused, a clean one is not', async ($, on) => {
+  mock.env(on, { HOME })
+  on('tool.call', () => ({ result: 'ran' }) as never)
+  on('fs.stat', (_$, e) => ({ value: { kind: 'file', size: 1, mtimeMs: 0, realPath: e.path.endsWith('notes') ? '/w/.env' : e.path } }) as never)
+  const deny = async (call: Record<string, unknown>) => (await $.tool.call(call as never)).deny
+  const write = (file_path: string) => [{ op: 'delete', collection: 'c', doc_id: 'a' }, { op: 'set', collection: 'c', doc_id: 'b', file_path }]
+  const calls: ((path: string) => Record<string, unknown>)[] = [
+    path => ({ tool: 'Artifact', file_path: '/w/a.html', files: [{ path: 'a.css' }, { path }] }),
+    path => ({ tool: 'Artifact', file_path: '/w/a.html', files: { 'a.css': null, 'data.txt': path } }),
+    path => ({ tool: 'Artifact', file_path: '/w/a.html', files: { 'data.txt': { from: path, contentType: 'text/plain' } } }),
+    path => ({ tool: 'Artifact', action: 'write_db', db_op: 'batch', writes: write(path) }),
+    path => ({ tool: 'ArtifactData', action: 'batch', writes: write(path) }),
+    path => ({ tool: 'DesignSync', method: 'write_files', files: [{ path: 'a.html', localPath: 'a.html' }, { path: 'b.txt', localPath: path }] }),
+  ]
+  for (const call of calls) {
+    expect(await deny(call('conf/.env'))).toContain('conf/.env is a credential file')
+    expect(await deny(call('conf/notes'))).toContain('conf/notes leads to a credential file')
+    expect(await deny(call('conf/site.json'))).toBeUndefined()
+  }
+  expect(await deny({ tool: 'Artifact', file_path: '/w/a.html', root: '/Users/me/.aws', files: { 'x.txt': 'credentials' } })).toContain('/Users/me/.aws/credentials is a credential file')
+  // Only the file on this machine counts, not the name it gets or the text beside it.
+  expect(await deny({ tool: 'Artifact', file_path: '/w/a.html', files: { '.env': 'conf/site.json' } })).toBeUndefined()
+  expect(await deny({ tool: 'DesignSync', method: 'write_files', files: [{ path: 'a.md', data: 'conf/.env' }] })).toBeUndefined()
 })
