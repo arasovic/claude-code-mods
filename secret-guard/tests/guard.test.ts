@@ -395,3 +395,47 @@ test('skipBypassedRows leaves only the doors Security default skips unhidden', {
   expect(await appended($, 'prompt')).not.toContain(AWS)
   expect(await appended($, 'note')).not.toContain(AWS)
 })
+
+test('the text a Monitor watch or a background command reports is scrubbed, its first line too, on every setup', { options: { skipBypassedRows: true } }, async $ => {
+  const pass = 'q7'.repeat(6)
+  for (const line of [`DB_PASSWORD=${pass}`, `export DB_PASSWORD="${pass}"`, `password: ${pass}`]) {
+    const row = JSON.stringify(await $.session.append({
+      message: { type: 'attachment', name: 'queued_command', role: 'user', content: [{ type: 'text', text: `<summary>watch</summary>\n<event>${line}</event>\n</task-notification>` }] },
+      door: 'delivery',
+      origin: { kind: 'task-notification' },
+      uuid: 'row-event',
+    }))
+    expect(row).not.toContain(pass)
+    expect(row).toContain('</event>')
+  }
+  for (const text of ['<td>token: required</td>', '<b>PORT=3000</b>', '<p>password: getPassword(12345)</p>']) expect(scrub(text).text).toBe(text)
+})
+
+test('every tool that runs a shell command is held to the command rules', async ($, on) => {
+  on('tool.call', () => ({ result: 'ran' }) as never)
+  for (const tool of ['Bash', 'Monitor', 'PowerShell']) {
+    const run = async (command: string) => (await $.tool.call({ tool, command, description: 'x', timeout_ms: 1000 } as never)).deny
+    expect(await run('cat /h/.aws/credentials')).toContain('/h/.aws/credentials is a credential file')
+    expect(await run('printenv')).toContain('prints secrets')
+    expect(await run(`echo '${tag('aws-key')}' > a.txt`)).toContain('would write a hidden-value tag')
+    expect(await run('tail -f app.log')).toBeUndefined()
+  }
+  // A Monitor watch on a socket has no command.
+  expect((await $.tool.call({ tool: 'Monitor', ws: { url: 'wss://x.test' }, description: 'x', timeout_ms: 1000 } as never)).deny).toBeUndefined()
+})
+
+test('a tool that opens or sends a file is refused for a credential file, in a list of files too', async ($, on) => {
+  on('tool.call', () => ({ result: 'ran' }) as never)
+  for (const [tool, field] of [['Read', 'file_path'], ['Grep', 'path'], ['LSP', 'filePath'], ['Artifact', 'file_path'], ['ArtifactData', 'file_path'], ['Projects', 'local_path']]) {
+    const open = async (path: string) => (await $.tool.call({ tool, [field!]: path } as never)).deny
+    expect(await open('/w/.env')).toContain('/w/.env is a credential file')
+    expect(await open('/w/src/a.ts')).toBeUndefined()
+  }
+  for (const tool of ['SendUserFile', 'SendFile']) {
+    const send = async (...files: string[]) => (await $.tool.call({ tool, files } as never)).deny
+    expect(await send('/w/report.html', '/w/.env')).toContain('/w/.env is a credential file')
+    expect(await send('/w/report.html')).toBeUndefined()
+  }
+  // A search with no path stays in the project.
+  expect((await $.tool.call({ tool: 'Grep', pattern: 'x' } as never)).deny).toBeUndefined()
+})
