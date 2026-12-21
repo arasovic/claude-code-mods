@@ -1,5 +1,6 @@
 import type { EngineInterface, FsEntry, Register, SessionAppendDoor } from 'claude-code'
 import { ENV_CHECK_TOOL, ENV_PATHS, envCheck, envCheckSpec } from './env-check'
+import { loadProjectRules, PROJECT_FILE, type PathRule, type ProjectRules } from './project-rules'
 import {
   braceWords, commandSegments, globPart, isGlob, jqReadsEnvironment, pathWords, quotedWords, unquotedWords, withoutDataHeredocs,
   withoutHeredocs, withoutJqFilter,
@@ -73,6 +74,14 @@ export const scrub = (text: string): { text: string; rules: string[] } => {
     out = out.replace(pattern, match => {
       // A cut-off private key runs to the end of the text, so the example check would read unrelated words.
       if (rule !== 'private-key' && isExample(match)) return match
+      rules.push(rule)
+      return tag(rule)
+    })
+  }
+  // A project's own formats come after the built-in ones and carry their own names. The project named each format, so the
+  // example check does not apply.
+  for (const [rule, pattern] of project?.patterns ?? []) {
+    out = out.replace(pattern, () => {
       rules.push(rule)
       return tag(rule)
     })
@@ -158,7 +167,24 @@ const SENSITIVE_PATHS: readonly RegExp[] = [
 
 const withHome = (path: string, home: string) => path.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, home)
 
-export const sensitivePath = (path: string, home: string, rules = SENSITIVE_PATHS): boolean => {
+// What the project's .claude/secret-guard.json adds, read at session start. Module state starts over on reload, and session.start
+// runs again then. Every path check starts from the built-in rules plus the project's, so a project can only add.
+const BUILT_IN_RULES: ReadonlySet<string> = new Set([...SECRET_RULES.map(([rule]) => rule), 'secret-value'])
+let project: ProjectRules | undefined
+let activePaths: readonly PathRule[] = SENSITIVE_PATHS
+let activeSpacedPaths: readonly PathRule[] = SPACED_PATHS
+// The tag of a hidden value. Rule names hold only a-z, 0-9 and a dash.
+const tagPattern = (names: Iterable<string>) => new RegExp(`\\[secret-guard${': '}(${[...names].join('|')})\\]`)
+let emittedTag = tagPattern(BUILT_IN_RULES)
+
+const useProjectRules = (rules: ProjectRules | undefined) => {
+  project = rules
+  activePaths = [...SENSITIVE_PATHS, ...(rules?.paths ?? [])]
+  activeSpacedPaths = [...SPACED_PATHS, ...(rules?.spacedPaths ?? [])]
+  emittedTag = tagPattern([...BUILT_IN_RULES, ...(rules?.patterns ?? []).map(([name]) => name)])
+}
+
+export const sensitivePath = (path: string, home: string, rules = activePaths): boolean => {
   // `$APPDATA` and `$LOCALAPPDATA` (Git Bash) and their `%…%` forms (cmd) become Windows paths, so the AppData rules see them.
   const expanded = withHome(path, home)
     .replace(/^(?:\$\{?|%)(local)?appdata(?:\}|%)?(?=[\\/]|$)/i, (_, local) => `C:\\AppData\\${local ? 'Local' : 'Roaming'}`)
@@ -287,7 +313,7 @@ export const secretCommand = (command: string, home: string): string | undefined
     if (token) return `${token} is a credential file`
     // A quoted sentence ends like many paths (`-m "~/.ssh/config: add a host"`), so a whole quoted word is held only to
     // the rules for paths with spaces, the ones that need one.
-    const quotedPath = quotedWords(text).find(word => sensitivePath(word, home, SPACED_PATHS))
+    const quotedPath = quotedWords(text).find(word => sensitivePath(word, home, activeSpacedPaths))
     if (quotedPath) return `${quotedPath} is a credential file`
   }
   return undefined
@@ -296,13 +322,11 @@ export const secretCommand = (command: string, home: string): string | undefined
 const FILE_TOOLS: Record<string, string> = { Read: 'file_path', Edit: 'file_path', Write: 'file_path', NotebookEdit: 'notebook_path' }
 const LOCAL_WRITES = new Set(['Write', 'Edit', 'NotebookEdit'])
 
-const EMITTED_TAG = new RegExp(`\\[secret-guard${': '}(${[...SECRET_RULES.map(([rule]) => rule), 'secret-value'].join('|')})\\]`)
-
 // A tag in a file write, a shell command (`sed -i`, `>`) or an MCP call can replace the real value. Bash's description is only
 // shown, and an old_string holding a tag cannot match the file anyway, so checking every other field costs nothing.
 export const writesPlaceholder = (tool: string, args: Record<string, unknown>) =>
   (LOCAL_WRITES.has(tool) || tool === 'Bash' || tool.startsWith('mcp__')) &&
-  EMITTED_TAG.test(JSON.stringify(tool === 'Bash' ? { ...args, description: undefined } : args))
+  emittedTag.test(JSON.stringify(tool === 'Bash' ? { ...args, description: undefined } : args))
 
 const READ_HINT = `Do not try another way to read it. To learn whether a .env-style file sets a variable, call ${ENV_CHECK_TOOL} (load it with ToolSearch first), which never shows the value. Otherwise use a template such as .env.example, or ask the user to run the step and share only what is safe.`
 const SEND_HINT = 'Take the secret out of the call. If the step needs it, ask the user to run it themselves.'
@@ -358,9 +382,19 @@ const commandSpec = { name: COMMAND, description: 'Shows what secret-guard block
 // toTimeString starts with the local HH:MM:SS.
 const clock = (at: number) => new Date(at).toTimeString().slice(0, 8)
 
+// What the project's file added and what it left out, by key name only: an entry's text could be a secret.
+const SKIPPED_SHOWN = 10
+const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+const projectLines = () => {
+  if (!project) return []
+  const rows = project.skipped.slice(0, SKIPPED_SHOWN).map(item => `  skipped: ${item}`)
+  if (project.skipped.length > SKIPPED_SHOWN) rows.push(`  and ${project.skipped.length - SKIPPED_SHOWN} more skipped`)
+  return [`Project rules: ${count(project.paths.length, 'file')}, ${count(project.patterns.length, 'pattern')} (${PROJECT_FILE})`, ...rows]
+}
+
 export const blocksView = (t: typeof tally = tally) => {
-  if (t.blocked === 0 && t.hidden === 0) return 'Nothing blocked or hidden since this load.'
-  const lines = [`Since this load: ${t.blocked} blocked, ${t.hidden} hidden`]
+  if (t.blocked === 0 && t.hidden === 0) return ['Nothing blocked or hidden since this load.', ...projectLines()].join('\n')
+  const lines = [`Since this load: ${t.blocked} blocked, ${t.hidden} hidden`, ...projectLines()]
   for (const [kind, title] of [['blocked', 'Blocked'], ['hidden', 'Hidden']] as const) {
     const rows = [...groups.values()].filter(g => g.kind === kind).sort((a, b) => b.count - a.count)
     if (rows.length > 0) lines.push('', title, ...rows.map(g => `  ${g.source} · ${g.category}: ${g.count}`))
@@ -377,6 +411,19 @@ export const statusText = (t: typeof tally) => {
 
 function show($: EngineInterface) {
   $.ui.status(statusText(tally))
+}
+
+// Reads the project's file. A file that cannot be used leaves the built-in rules on, and one toast says what was skipped,
+// by key name, never by the text of an entry.
+const TOAST_SHOWN = 5
+const loadProject = async ($: EngineInterface, cwd: string) => {
+  const rules = await loadProjectRules($, cwd, BUILT_IN_RULES).catch(() => undefined)
+  useProjectRules(rules)
+  if (!rules || rules.skipped.length === 0) return
+  const more = rules.skipped.length - TOAST_SHOWN
+  try {
+    $.ui.toast(`${PROJECT_FILE} skipped: ${rules.skipped.slice(0, TOAST_SHOWN).join(', ')}${more > 0 ? `, and ${more} more` : ''}`, { timeoutMs: 10_000 })
+  } catch { /* the view lists them too */ }
 }
 
 // A link named like any file can lead to a credential file.
@@ -489,6 +536,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     home = (await $.env.get('HOME')) ?? ''
     tally.scrubOff = (await $.env.get('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB')) !== '1'
+    await loadProject($, e.cwd)
     show($)
     // The status and the tool matter more than the command: a refused registration must not stop them.
     try { await $.command.register(commandSpec) } catch { /* the status line still shows the counts */ }
