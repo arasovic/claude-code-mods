@@ -300,9 +300,8 @@ const resetSpec = (action: ContextAction) => {
 }
 
 // The handoff goes to disk before the clear, so a failed submit cannot lose it.
-const saveHandoff = async ($: EngineInterface, handoff: string) => {
+const saveHandoff = async ($: EngineInterface, handoff: string, cwd: string) => {
   const at = new Date(await $.clock.now())
-  const cwd = await $.session.cwd()
   const sessionId = await $.session.id()
   const home = (await $.env.get('HOME')) ?? '.'
   const project = (cwd.split('/').filter(Boolean).pop() ?? 'root').replace(/[^\w.-]+/g, '-')
@@ -573,9 +572,12 @@ export const register: Register = (on, options) => {
         }
         if (isWaiting) $.ui.toast(job.limited ? `session-meter: compacted; ${WAITING}` : 'session-meter: compacted; waiting for you')
       } else {
-        saved = await saveHandoff($, job.handoff)
+        const cwd = await $.session.cwd()
+        saved = await saveHandoff($, job.handoff, cwd)
         $.ui.toast(`session-meter: clearing; handoff saved to ${saved}`)
-        const text = `session-meter cleared the previous conversation. Its handoff, also saved to ${saved}:\n\n${job.handoff}`
+        // The message sent right after the /clear reaches the model before the working directory does (Claude Code
+        // 2.1.354), so it names the folder: a model that saw only paths under home wrote its files there.
+        const text = `session-meter cleared the previous conversation. The work goes on in the working directory ${cwd}. Its handoff, also saved to ${saved}:\n\n${job.handoff}`
         if (!job.limited) alone = text
         const count = await read($, continues)
         await $.command.run({ command: 'clear' })
