@@ -8,6 +8,9 @@ const EMPTY: FooterStats = { tools: 0, failed: 0, requests: 0, agents: [], input
 const live = atom({ plugin: 'turn-footer', key: 'live' } as const, EMPTY)
 const done = atom({ plugin: 'turn-footer', key: 'done' } as const, [] as { durationMs: number; stats: FooterStats }[])
 const running = atom({ plugin: 'turn-footer', key: 'running' } as const, [] as FooterRunning[])
+// Who opened the turn that runs: the main thread, an agent by its id, or nobody ('') between two turns.
+// In the state, so a reload keeps it. At the first load a main turn may be running.
+const opener = atom({ plugin: 'turn-footer', key: 'opener' } as const, 'main')
 
 export const clock = (ms: number) => {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -79,26 +82,35 @@ export const register: Register = on => {
   // An agent that the mod did not hear start, as after a reload, belongs to the turn it is first heard in.
   let turn = 0
   const startedIn = new Map<string, number>()
+  // An agent that another one starts belongs to that one's turn.
+  const parentTurn = new Map<string, number>()
+  const turnOf = (agentId: string) => parentTurn.get(agentId) ?? startedIn.get(agentId)
   const isLate = (agentId: string | undefined) => {
     if (agentId === undefined) return false
     if (!startedIn.has(agentId)) startedIn.set(agentId, turn)
-    return startedIn.get(agentId) !== turn
+    return turnOf(agentId) !== turn
   }
-  // Whether the turn still runs, and the agent that opened it: none for a main turn. After a reload a main turn may be running.
-  let isOpen = true
-  let opener: string | undefined
 
   on('turn.start', async ($, e, next) => {
     // A subagent's run is a turn of its own, inside the main turn that these counts are for. A forked skill that the person types
     // has no main turn, so its agent opens the counts.
-    if (e.agentId === undefined || !isOpen) {
+    if (e.agentId === undefined || !(await read($, opener))) {
       turn++
-      isOpen = true
-      opener = e.agentId
+      await update($, opener, () => e.agentId ?? 'main')
       await update($, live, () => EMPTY)
     }
     if (e.agentId !== undefined) startedIn.set(e.agentId, turn)
     return next(e)
+  })
+
+  // The id comes here before the agent's first request ends, but the hooks on its turn.start may still run.
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    const from = e.parentAgentId === undefined ? undefined : turnOf(e.parentAgentId)
+    if (r.agentId === undefined) return r
+    if (from === undefined) parentTurn.delete(r.agentId)
+    else parentTurn.set(r.agentId, from)
+    return r
   })
 
   on('tool.call', async ($, e, next) => {
@@ -139,7 +151,7 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === opener) isOpen = false
+    if ((e.agentId ?? 'main') === (await read($, opener))) await update($, opener, () => '')
     // A subagent's run is a turn of its own; its steps already counted toward the main turn.
     if (e.agentId === undefined) {
       const stats = await read($, live)
