@@ -54,6 +54,7 @@ Limits:
 - The file is at most 64 KB, with at most 50 globs and 20 patterns. A glob has at most 200 characters.
 - A bad entry (a wrong type, a glob of only wildcards, a pattern with a missing or wrong field, a pattern written as a regular expression, a taken name) is skipped alone. An unknown key inside a pattern is ignored and reported. Bad JSON, a file over 64 KB or a file that cannot be read skips the whole file. The built-in rules stay on in every case.
 - One toast at the start of the session names the file and what was skipped. It gives the key name or the position, never the text of an entry. The `/secret-guard` view shows a line with the number of rules loaded, then the skipped entries.
+- A check waits for the file for at most 3 seconds. After that the built-in rules hold alone, and the project's rules take effect when the file has been read.
 - The mod reads the file when the session starts, and again when the mod itself reloads, for example after an update. An edit to the file applies in the next session: `/reload-plugins` reloads only the mods that changed, and in the terminal `/clear` keeps the rules read at the start.
 
 ## Turn on env scrubbing too
@@ -106,16 +107,18 @@ Turn it on only on a Team or Enterprise plan or with managed settings. On any ot
   - WireGuard's `PrivateKey = …`, Azure DevOps tokens, and PHP's `define('DB_PASSWORD', '…')`
   - a `Cookie:` header outside a HAR file
   - a Kubernetes Secret `data:` value whose key is not named like a secret (`tls.key`, `.dockerconfigjson`)
-  - a password shorter than 8 characters. For any other secret-named value the limit is 12, or 8 when it is unquoted, ends its line and holds a digit
+  - a password shorter than 8 characters. For any other secret-named value the limit is 12. It is 8 when the value is unquoted, ends its line and holds a digit, and the name ends in `token`, `secret`, `api_key`, `access_key`, `private_key` or `secret_key`. So `REDISCLI_AUTH=k7Qm2xW9` stays visible
   - an unquoted value with no digit, or with a comment after it, in a YAML line or under a lower-case name (`password: hunterhunter`, `db_password = hunterhunter`)
   - a value with a `${…}` or `$(…)` near its start (`API_TOKEN=${PREFIX}abc123…`)
   - a value in quotes escaped by a backslash (`{\"password\":\"…\"}`), `terraform output -json`, and `docker inspect` printed on one line
-  - a piece of a private key that holds neither its BEGIN nor its END line
+  - a connection string password without a digit, or one that starts with `/`, `~`, `.` or `[`, which reads as a path or a pattern
+  - a piece of a private key that holds neither its BEGIN nor its END line. A piece with only the END line also stays visible when it is a single short line, above a blank line, on one line with `\n` between the parts, in quotes with a `+` after them, or behind a prefix such as `12-`, `tls.pem-`, `-12<tab>`, a log's time or a container's name
   - a value that reads as a constant in code: a dotted name or a call after a spaced `=` (`API_TOKEN = settings.token`)
   - a YAML map value whose name does not end like a secret's (`DB_PASS: …`, `REDISCLI_AUTH: …`, `SECRET_KEY_BASE: …`)
   - a JSON `"name": "DB_PASSWORD", "value": "…"` pair, and a Kubernetes `value:` that is not on the line after its `name:`
   - a Bearer or Basic credential with no `Authorization` header name before it, or shorter than 20 characters
 - A URL credential (`?token=`, `?api_key=`, `X-Amz-Signature=`, `sig=`) is hidden in your messages too. So a signed download link you paste reaches Claude without its signature, and Claude cannot open it. Download the file yourself and give Claude its path.
+- `echo $NAME` is refused when the name holds a word such as `TOKEN`, `SECRET`, `PASSWORD` or `API_KEY`, or is one of `DB_PASS`, `DATABASE_PASS`, `SMTP_PASS`, `MAIL_PASS`, `ADMIN_PASS`, `MYSQL_PWD` and `REDISCLI_AUTH`. Another name, such as `$FTP_PASS`, runs.
 - A command that sends a variable, such as `curl "https://api.test/?t=$TOKEN"`, runs. The mod sees only the name, not the value. Env scrubbing (above) is the defense here.
 - Commands are read in shell (sh, bash, zsh) form only. PowerShell and cmd forms that print secrets, such as `echo $env:API_KEY`, `Get-ChildItem Env:` or `cmd /c set`, run. A credential file name in them is still blocked, but an unquoted relative path with backslashes, such as `.aws\credentials`, is not seen.
 - `Grep` over a folder, like `grep -r`, can read a credential file in it. The mod hides known key formats and `NAME=value` and YAML lines in the result, also behind the file name and line number of `grep`, `rg` and `git grep`, the marks of a diff, and the line numbers of `cat -n` and `bat`. These lines stay visible:
@@ -138,7 +141,7 @@ Turn it on only on a Team or Enterprise plan or with managed settings. On any ot
   - The answer shows a path as Claude typed it, so `~/app/.env` does not show your home folder.
   - It follows a link only to one of these files. When it cannot tell where a link leads, it does not read the file.
 - The screen can show a row for a moment before it is rewritten. Claude and the transcript only read the hidden form.
-- A value hidden in source code, such as a test token, is hidden from Claude as well. Claude can still edit the other lines of that file. A file write, shell command or MCP call that would put a `[secret-guard: <rule>]` tag back is refused, so the real value is never overwritten; Claude will ask you to change that line. An edit with the tag only in the text to replace is refused with the advice to pick other lines, because the file holds the real value there.
+- A value hidden in source code, such as a test token, is hidden from Claude as well. Claude can still edit the other lines of that file. A file write, shell command or MCP call that would put a `[secret-guard: <rule>]` tag back is refused, so the real value is never overwritten; Claude will ask you to change that line. An edit with the tag only in the text to replace is refused with the advice to pick other lines, because the file holds the real value there. Any text of the form `[secret-guard: some-name]` counts as a tag, so a file that quotes one, such as a document about this mod, cannot be written by Claude. `[secret-guard: <rule>]` can.
 
 ## Install
 

@@ -116,6 +116,10 @@ test('a value never comes from the next line, and a line break before a quoted l
     'Authorization: Bearer\nrequest-id-0123456789abcdef',
   ]) expect(scrub(text).text).toBe(text)
   const pw = 'hunter2' + 'hunter2x'
+  expect(scrub(`SECRET_KEY_BASE =\n    "${pw}"\nPORT = 1`).text).toBe(`SECRET_KEY_BASE =\n    "${tag('secret-value')}"\nPORT = 1`)
+  // A folded header goes on in an indented line.
+  const bearer = 'Ab1'.repeat(8)
+  for (const next of ['\n ', '\r\n\t']) expect(scrub(`Authorization: Bearer${next}${bearer}`).text).toBe(`Authorization: Bearer${next}${tag('secret-value')}`)
   for (const line of ['const token =\n  "PW"', '"password":\n    "PW"', "headers.secret =\r\n\t'PW'"])
     expect(scrub(line.replace('PW', pw)).text).toBe(line.replace('PW', tag('secret-value')))
 })
@@ -129,6 +133,7 @@ test('a value may hold #, $ and < after its first character, and a reference, co
   }
   expect(scrub('{"password": "Zk7{Qm2xWv9"}').text).toBe(`{"password": "${hidden}"}`)
   expect(scrub('<event>DB_PASSWORD=ab#Zk7Qm2x</event>').text).toBe(`<event>DB_PASSWORD=${hidden}</event>`)
+  expect(scrub('<event>token = "Zk7Qm2xWv9</event>x"').text).toBe('<event>token = "Zk7Qm2xWv9</event>x"')
   expect(scrub('<event>password: ab#Zk7Qm2x</event>').text).toBe(`<event>password: ${hidden}</event>`)
   for (const text of [
     'API_TOKEN=${VAR}suffix12345', 'API_TOKEN="${VAR}suffix12345"', 'API_TOKEN=app-${CI_TOKEN}-suffix', 'API_TOKEN=$(cat token.txt)', 'password: ${DB_PASS_1}suffix', 'API_TOKEN=#12345678901', 'API_KEY=<your-key-here-1>',
@@ -155,7 +160,8 @@ test('dashed, camel case and passphrase names, a connection string and a Dockerf
     expect(scrub(form.replace('@@', v)).text).toBe(form.replace('@@', hidden))
   expect(scrub('SSH_PASSPHRASE=correcthorse').text).toBe('SSH_PASSPHRASE=' + hidden)
   expect(scrubDeep({ secretKey: v, 'x-api-key': v, passphrase: v, publicKey: v }, [])).toEqual({ secretKey: hidden, 'x-api-key': hidden, passphrase: hidden, publicKey: v })
-  for (const text of ['ENV NODE_ENV=production-build', 'a.password=b1.value2;c()', ';password=getPassword1(a);', 'password=short1;', ';password=yourpassword;'])
+  for (const text of ['ENV NODE_ENV=production-build', 'a.password=b1.value2;c()', ';password=getPassword1(a);', 'password=short1;', ';password=yourpassword;',
+    'pwd=/Users/me/project2; cd $pwd && ls', 'pwd=~/project2; ls', ';pwd=./project2', 'rg "password=[a-z0-9]{8,};" src'])
     expect(scrub(text).text).toBe(text)
 })
 
@@ -163,12 +169,20 @@ test('the end of a private key hides the lines above it, and nothing else', () =
   const body = Array.from({ length: 4 }, (_, at) => `Zk7${at}`.repeat(16))
   const end = '-----END RSA ' + 'PRIVATE KEY-----'
   const hidden = tag('private-key')
-  for (const before of ['', 'my.txt-12-', '     3\t', '+', '    '])
+  for (const before of ['', 'my.txt-12-', 'my.txt:', '     3\t', '+', '    ', '  "'])
     expect(scrub(['first line', ...[...body, 'Qw==', end].map(line => before + line), 'after'].join('\n')).text).toBe(`first line\n${before}${hidden}\nafter`)
   expect(scrub(`${body[0]}\r\n${end}\r\n`).text).toBe(`${hidden}\r\n`)
   // PGP writes a checksum line last.
   expect(scrub(`\n${body[0]}\nAb12\n=x1Yz\n-----END PGP ${'PRIVATE KEY'} BLOCK-----`).text).toBe(`\n${hidden}`)
   for (const text of [`A key ends with this line\n${end}`, `${body[0]}\n-----END CERTIFICATE-----`, `${body[0]}\n\n${end}`, end, `done\n${end}`, `${body[0]}\nab\ncd\nef\n${end}`]) expect(scrub(text).text).toBe(text)
+})
+
+test('many key ends on one line are read once', () => {
+  const ends = ('-----END PRIVATE' + ' KEY-----').repeat(20_000)
+  const started = performance.now()
+  expect(scrub(('Zk7Qm2xW'.repeat(8) + '\n').repeat(8000) + ends).text.length).toBeLessThan(ends.length)
+  // About 10 milliseconds on the machine this was written on. It was seconds when each end looked back.
+  expect(performance.now() - started).toBeLessThan(2000)
 })
 
 test('hostile text takes time in proportion to its length', () => {
@@ -208,16 +222,16 @@ test('a value with no digit after a spaced = is code only behind a prefix', () =
 test('a global option before the subcommand does not hide a command that prints secrets', () => {
   for (const c of ['kubectl -n prod get secret db -o yaml', 'kubectl --context x --namespace=y get secrets', 'kubectl --context x config view --raw', 'aws --profile prod secretsmanager get-secret-value --secret-id x',
     'aws --profile "my prod" --no-cli-pager --region eu-central-1 ssm get-parameter --name x --with-decryption', 'aws --profile prod configure get aws_secret_access_key', 'gcloud --project x secrets versions access latest --secret=db',
-    'gcloud --account x auth print-access-token', 'vault -address=https://v kv get secret/x', 'vault -namespace x read secret/x', 'doppler -p x secrets', 'doppler --project x secrets download', 'git -C x credential fill', 'git -c a.b=c -C "my dir" credential fill'])
+    'gcloud --account x auth print-access-token', 'vault -address=https://v kv get secret/x', 'vault -namespace x read secret/x', 'doppler -p x secrets', 'doppler --project x secrets download', 'security -q find-generic-password -w', 'az --subscription x keyvault secret show --name y', 'git -C x credential fill', 'git -c a.b=c -C "my dir" credential fill'])
     expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: expect.stringContaining('prints secrets') })
   for (const c of ['kubectl -n secret get pods', 'kubectl -n prod get pods', 'aws --profile prod configure list', 'aws --profile prod s3 ls', 'gcloud --project x secrets list', 'vault policy read x', 'doppler run -- npm run secrets',
     'git commit -m "stop calling git credential fill"', 'git log --grep "credential fill"', 'git -C x config --get credential.helper'])
     expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: undefined })
 })
 
-test('echo of a variable that ends in _PASS, _AUTH or _PWD is refused, PWD and names that only look like one are not', () => {
+test('echo of a variable known to hold a password is refused, another name that ends like one is not', () => {
   for (const c of ['echo $DB_PASS', 'printf "%s" "${REDISCLI_AUTH}"', 'echo $MYSQL_PWD', 'cat <<< "$DB_PASS"', 'echo $SSH_PASSPHRASE']) expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: expect.stringContaining('prints secrets') })
-  for (const c of ['echo $PWD', 'echo "$OLDPWD"', 'echo $AUTHOR', 'echo $BYPASS', 'echo "$PASS passed, $FAIL failed"', 'echo $GIT_AUTHOR_NAME', 'echo $DB_PASSES']) expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: undefined })
+  for (const c of ['echo $PWD', 'echo "$OLDPWD"', 'echo $AUTHOR', 'echo $BYPASS', 'echo "$PASS passed, $FAIL failed"', 'echo "$TESTS_PASS passed, $TESTS_FAIL failed"', 'echo $ORIG_PWD', 'echo "$USE_AUTH"', 'cat <<< "$USE_AUTH"', 'echo $GIT_AUTHOR_NAME', 'echo $DB_PASSES']) expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: undefined })
 })
 
 test('a test for a credential file runs behind if, while and !, and what follows it is still read', () => {

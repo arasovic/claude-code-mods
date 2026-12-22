@@ -10,16 +10,18 @@ const tag = (rule: string) => '[secret-guard' + ': ' + rule + ']'
 const FILE = '/w/.claude/secret-guard.json'
 const RULES = { files: ['deploy/*.sec', '*.vault', 'conf/**/*.pem'], patterns: { 'acme-token': { prefix: 'acme_', chars: 'alnum', length: 24 } } }
 
-type State = { file?: unknown; size?: number; kind?: 'dir'; result: unknown; at?: string; there?: string[]; names?: string[] }
+type State = { file?: unknown; size?: number; kind?: 'dir'; result: unknown; at?: string; there?: string[]; names?: string[]; hold?: { path: string; until: Promise<void> } }
 
 // Starts a session in /w. The project file is whatever state.file holds: text as it is, anything else as JSON, none when undefined.
 // It stands at state.at. state.there lists the other paths that exist, and state.names what every folder holds.
+// A stat of state.hold.path waits for state.hold.until.
 const setUp = async ($: Engine, on: Parameters<TestBody>[1], state: State, cwd = '/w', isStarted = true) => {
   const toasts: string[] = []
   const reads: string[] = []
   const text = () => state.file === undefined || typeof state.file === 'string' ? state.file : JSON.stringify(state.file)
   mock.env(on, { HOME: '/Users/me' })
-  on('fs.stat', (_$, e) => {
+  on('fs.stat', async (_$, e) => {
+    if (e.path === state.hold?.path) await state.hold.until
     const content = text()
     if (e.path === (state.at ?? FILE) && content !== undefined) return { value: { kind: state.kind ?? 'file' as const, size: state.size ?? content.length, mtimeMs: 0, isLink: false } }
     // The test runner resolves a relative path against its own folder, so one is known by its end.
@@ -431,6 +433,35 @@ test('a call that comes in before the session starts again is refused by a proje
 test('a mention that comes in before the session starts again is refused by a project glob', async ($, on) => {
   await setUp($, on, { file: RULES, result: 'ran' }, '/w', false)
   expect(await $.prompt.mention({ mention: 'prod.sec', path: '/w/deploy/prod.sec' })).toHaveProperty('deny')
+})
+
+test('rules that do not come are waited for three seconds at most, and hold once they come', async ($, on) => {
+  const clock = mock.clock(on)
+  let answer = () => {}
+  const { read, start } = await setUp($, on, { file: RULES, hold: { path: FILE, until: new Promise(resolve => { answer = resolve }) }, result: 'ran' }, '/w', false)
+  const done: string[] = []
+  const all = Promise.all([read('/w/.env').then(deny => done.push(deny ?? 'ran')), start().then(() => done.push('started'))])
+  await clock.advance(2999)
+  expect(done).toEqual([])
+  await clock.advance(1)
+  await all
+  expect(done.toSorted()).toEqual([expect.stringContaining('/w/.env is a credential file'), 'started'])
+  // Later calls do not wait again.
+  expect(await read('/w/deploy/prod.sec')).toBeUndefined()
+  answer()
+  await clock.settle()
+  expect(await read('/w/deploy/prod.sec')).toContain('is a credential file')
+})
+
+test('the session start reads the rules of its own folder, and an older load that ends later does not replace them', async ($, on) => {
+  let answer = () => {}
+  const { read } = await setUp($, on, { file: RULES, hold: { path: '/old/.claude/secret-guard.json', until: new Promise(resolve => { answer = resolve }) }, result: 'ran' }, '/old', false)
+  const row = append($, 'before the start')
+  await $.session.start({ cwd: '/w', surface: null, isInteractive: true })
+  expect(await read('/w/deploy/prod.sec')).toContain('is a credential file')
+  answer()
+  await row
+  expect(await read('/w/deploy/prod.sec')).toContain('is a credential file')
 })
 
 test('quoted words come whole, an empty one too, so a source stays a source', () => {
