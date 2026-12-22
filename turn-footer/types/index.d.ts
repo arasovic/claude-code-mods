@@ -5,7 +5,8 @@ declare module 'claude-code' {
   interface PluginState {
     'turn-footer': {
       live: FooterStats
-      done: { durationMs: number; stats: FooterStats }[]
+      last: FooterStats
+      lines: { row: string; stats: FooterStats }[]
       running: FooterRunning[]
       opener: string
     }

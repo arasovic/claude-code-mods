@@ -12,6 +12,8 @@ Adds a turn summary and names the running tool in the spinner. The terminal show
 
 Subagent work counts toward the turn that the agent starts in. What a background agent does after that turn ends is not counted. Neither is the work of an agent that it starts then. A forked skill that you type runs outside a turn. While it runs, the cell counts its work alone.
 
+When a background agent reports back, Claude answers in a new turn. The summary under that answer counts the new turn alone. The time on the line above it can be longer: once the last agent has reported, Claude Code counts from the message that started the agents.
+
 The desktop app does not draw the "Worked for …" line, so the terminal keeps the line and the desktop gets the cell. The cell is narrower when the window leaves less room. Then it drops parts, the least useful first: subagents, requests, tool calls, tokens. Failures and the cache hit rate stay the longest. The cell is hidden when no part fits, and before the first turn has any numbers.
 
 ## Install
