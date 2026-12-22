@@ -226,19 +226,15 @@ test('an agent started by a background agent of an earlier turn is not counted i
   expect((await draw($, 'desktop', 40)).texts).toEqual(['2 tools'])
 })
 
-test('after a reload between two turns, a typed forked skill still counts from zero', async ($, on) => {
-  const { begin, read } = session($, on)
-  // The freshly loaded module knows only from the state that no turn runs.
-  let isLeft = true
-  on('state.get', { plugin: 'turn-footer', key: 'opener' }, async (_$, e, next) => {
-    if (!isLeft) return next(e)
-    isLeft = false
-    return { value: { value: '', version: 1 } }
-  })
-  await read(3)
-  await begin('f1', 'f1')
-  await read(1, 'f1')
-  expect((await draw($, 'desktop', 40, true)).texts).toEqual(['1 tool'])
+test('with no main turn yet, as after a /clear, each typed forked skill counts from zero', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  for (const fork of ['f1', 'f2']) {
+    await begin(fork, fork)
+    await request(fork)
+    await read(2, fork)
+    expect((await draw($, 'desktop', 40, true)).texts).toEqual(['2 tools', '1 agent', '1 request', '110 in  5 out', 'cache 91%'])
+    await end(fork, fork)
+  }
 })
 
 test('an agent whose start the mod did not hear counts only in the turn it is first heard in', async ($, on) => {

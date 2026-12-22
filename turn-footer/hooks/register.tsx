@@ -9,8 +9,8 @@ const live = atom({ plugin: 'turn-footer', key: 'live' } as const, EMPTY)
 const done = atom({ plugin: 'turn-footer', key: 'done' } as const, [] as { durationMs: number; stats: FooterStats }[])
 const running = atom({ plugin: 'turn-footer', key: 'running' } as const, [] as FooterRunning[])
 // Who opened the turn that runs: the main thread, an agent by its id, or nobody ('') between two turns.
-// In the state, so a reload keeps it. At the first load a main turn may be running.
-const opener = atom({ plugin: 'turn-footer', key: 'opener' } as const, 'main')
+// In the state, so a reload keeps it. A /clear empties it.
+const opener = atom({ plugin: 'turn-footer', key: 'opener' } as const, '')
 
 export const clock = (ms: number) => {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -117,6 +117,9 @@ export const register: Register = on => {
     const at = await $.clock.now()
     const id = e.tool_use_id ?? `${e.tool}:${at}`
     const main = e.agentId === undefined
+    // The mod can be loaded for the first time inside a main turn, whose turn.start it then did not hear. A call that another
+    // mod makes between two turns opens none.
+    if (main && next.origin.plugin === 'engine' && !(await read($, opener))) await update($, opener, () => 'main')
     if (main) await update($, running, list => [...list, { id, name: e.tool.startsWith('mcp__') ? (e.tool.split('__').at(-1) ?? e.tool) : e.tool, at }])
     let ok = false
     try {
