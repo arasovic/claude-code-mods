@@ -21,7 +21,9 @@ It also sends the model one hidden note when a threshold is crossed, and again o
 | 7d window at 80% and 90% | Warn clearly and ask before starting a large task |
 | Context at `contextAt` (60%) | When new work starts, suggest `/compact`, a fresh session, or a short handoff, whichever fits |
 
-A usage note is not repeated in the conversation that starts after a clear the mod ran itself. Your own `/clear` starts over, so the note can come once more.
+When a usage window crosses its threshold, you also see a short toast, such as `7-day usage at 90%, resets in 9h12m`. It comes with the note, so you hear of the limit even when the model does not mention it.
+
+A usage note is not repeated in the conversation that starts after a clear the mod ran itself. Your own `/clear` starts over, so the note and its toast can come once more.
 
 The note goes in as prompt context, not as a system prompt change, so the prompt cache is not invalidated. The pane lists the last five notes it sent.
 

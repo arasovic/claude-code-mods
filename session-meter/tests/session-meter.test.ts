@@ -203,7 +203,7 @@ const resetSession = ($: Engine, on: On, hold?: Hold, held = new Map<string, unk
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
   const tools: string[] = []
   on('tool.register', (_$, e) => (tools.push(e.name), { value: { tool: e.name } }))
-  const fill: { percent: number; week?: number } = { percent: 80 }
+  const fill: { percent: number; week?: number; fiveHour?: number } = { percent: 80 }
   const step = { text: 'Here is the table.' }
   on('turn.step', async function* (_$, e) {
     isRewritten = false
@@ -212,7 +212,10 @@ const resetSession = ($: Engine, on: On, hold?: Hold, held = new Map<string, unk
     return { turnId: e.turnId, index: e.index, answer: step.text, toolUses: [], stopReason: 'end_turn' as const, usage: null }
   })
   on('session.usage', () => {
-    const rateLimits = fill.week === undefined ? [] : [{ kind: 'seven_day', percentUsed: fill.week, resetsAt: '2026-10-04T21:00:00Z' }]
+    const rateLimits = [
+      ...(fill.fiveHour === undefined ? [] : [{ kind: 'five_hour', percentUsed: fill.fiveHour, resetsAt: '2026-10-02T10:00:00Z' }]),
+      ...(fill.week === undefined ? [] : [{ kind: 'seven_day', percentUsed: fill.week, resetsAt: '2026-10-04T21:00:00Z' }]),
+    ]
     // The host does not know the next request's size from a compaction to the response after it.
     const promptCache = { ttl: '1h' as const, recacheTokens: isRewritten ? undefined : 160_000 }
     return { value: { startedAt: 0, context: { window: 200_000, percent: fill.percent }, rateLimits, promptCache } } as never
@@ -251,7 +254,8 @@ const resetSession = ($: Engine, on: On, hold?: Hold, held = new Map<string, unk
   })
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   const toasts: string[] = []
-  on('ui.toast', (_$, e) => (toasts.push(e.text), { value: undefined }))
+  const timeouts: (number | undefined)[] = []
+  on('ui.toast', (_$, e) => (toasts.push(e.text), timeouts.push(e.timeoutMs), { value: undefined }))
   const runs: string[] = []
   on('command.run', async (_$, e) => {
     runs.push(`/${e.command} ${e.args}`.trim())
@@ -262,7 +266,7 @@ const resetSession = ($: Engine, on: On, hold?: Hold, held = new Map<string, unk
     await wait('after')
     return { text: '' }
   })
-  return { tools, compacts, submits, toasts, runs, running, fill, step, surfaces, engine }
+  return { tools, compacts, submits, toasts, timeouts, runs, running, fill, step, surfaces, engine }
 }
 
 test('a compact with next submits it as the next prompt, and one without next or with wait waits for the user', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
@@ -928,6 +932,42 @@ test('the path of the handoff the model reads is the path that was written, with
   await endReset($, { mode: 'clear', handoff: HANDOFF })
   expect(written[0]).toMatch(/^\/repo\/\.claude\/handoffs\//)
   expect(submits[0]?.text).toContain(`saved to ${written[0]}:`)
+})
+
+test('a crossed usage level shows the person one toast, both windows in one, and a full context alone shows none', { options: { contextAction: 'compact', autoOpen: false } }, async ($, on) => {
+  const { toasts, timeouts, fill, engine } = resetSession($, on)
+  await $.session.start({ cwd: '/repo', surface: null, isInteractive: true })
+  await $.prompt.submit(GO_ON)
+  expect(toasts).toEqual([])
+
+  // The other window is known too and has crossed nothing.
+  fill.fiveHour = 20
+  fill.week = 85
+  // A refused message takes no note to the model, so there is nothing to show yet.
+  engine.refuses = () => true
+  await $.prompt.submit(GO_ON)
+  expect(toasts).toEqual([])
+  engine.refuses = () => false
+  await $.prompt.submit(GO_ON)
+  await $.prompt.submit(GO_ON)
+  expect(toasts).toHaveLength(1)
+  expect(toasts[0]).toMatch(/^7-day usage at 85%, resets in /)
+  expect(timeouts).toEqual([10_000])
+
+  fill.week = 91
+  await $.prompt.submit(GO_ON)
+  expect(toasts).toHaveLength(2)
+  expect(toasts[1]).toContain('7-day usage at 91%')
+
+  // Both windows cross with one message.
+  fill.week = 50
+  fill.fiveHour = 20
+  await $.prompt.submit(GO_ON)
+  fill.week = 85
+  fill.fiveHour = 82
+  await $.prompt.submit(GO_ON)
+  expect(toasts).toHaveLength(3)
+  expect(toasts[2]).toMatch(/^5-hour usage at 82%, resets in \S+ · 7-day usage at 85%, resets in /)
 })
 
 test('a usage note goes out once across the mod\'s own clear, a higher level still goes out, and a full context is noted again', { options: { contextAction: 'compact-or-clear', autoOpen: false } }, async ($, on) => {
