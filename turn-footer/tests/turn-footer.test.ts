@@ -126,6 +126,7 @@ test('the cell takes the same width for a short summary and a long one', async (
 const session = ($: Engine, on: On) => {
   const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 0, model: 'm' }
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('agent.spawn', (_$, e) => ({ model: 'm', agentId: e.prompt }))
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('tool.call', () => ({ result: 'ran' }) as never)
   on('clock.now', () => ({ value: 0 }))
@@ -188,6 +189,56 @@ test('a background agent that runs on into the next turn is not counted there', 
   await read(2, 'a1')
   await end('t3')
   expect((await draw($, 'desktop', 40)).texts).toEqual(['2 tools'])
+})
+
+test('an agent started by a background agent of an earlier turn is not counted in the running one', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  // The spawn answers with the child's id, which is the prompt here. On the host that comes while the hooks on the child's turn.start still run.
+  const answer = (id: string, parentAgentId?: string) => $.agent.spawn({ prompt: id, parentAgentId } as never)
+  const spawn = async (id: string, parentAgentId?: string) => void (await begin(id, id), await answer(id, parentAgentId))
+  await begin('t1')
+  await spawn('a1')
+  await request('a1')
+  await end('t1')
+
+  await begin('t2')
+  await request()
+  await spawn('a2', 'a1')
+  await answer('a3', 'a2')
+  await begin('a3', 'a3')
+  for (const id of ['a2', 'a3']) {
+    await read(3, id)
+    await request(id)
+  }
+  expect((await draw($, 'desktop', 40, true)).texts).toEqual(['1 request', '110 in  5 out', 'cache 91%'])
+  // One that the running turn starts still counts there, with its own child.
+  await spawn('b1')
+  await spawn('b2', 'b1')
+  await read(1, 'b2')
+  await end('t2')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 tool', '1 request', '110 in  5 out', 'cache 91%'])
+
+  // Resumed by the main thread, it is work of that turn.
+  await begin('t3')
+  await spawn('a2')
+  await read(2, 'a2')
+  await end('t3')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['2 tools'])
+})
+
+test('after a reload between two turns, a typed forked skill still counts from zero', async ($, on) => {
+  const { begin, read } = session($, on)
+  // The freshly loaded module knows only from the state that no turn runs.
+  let isLeft = true
+  on('state.get', { plugin: 'turn-footer', key: 'opener' }, async (_$, e, next) => {
+    if (!isLeft) return next(e)
+    isLeft = false
+    return { value: { value: '', version: 1 } }
+  })
+  await read(3)
+  await begin('f1', 'f1')
+  await read(1, 'f1')
+  expect((await draw($, 'desktop', 40, true)).texts).toEqual(['1 tool'])
 })
 
 test('an agent whose start the mod did not hear counts only in the turn it is first heard in', async ($, on) => {
