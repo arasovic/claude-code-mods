@@ -93,7 +93,7 @@ test('a compose list item and a Kubernetes name and value pair hide only the val
       '      - DB_PASSWORD=${DB_PASSWORD}',
       '      - "DB_PASSWORD=$DB_PASSWORD"',
       '      - DB_PASSWORD',
-      '- token = something12345',
+      '- token = something',
       '- set PASSWORD=hunter2hunter2 in the shell',
       '-\tX_TOKEN = C.NL80211_X_TOKEN',
       '- TOKEN_READ = STANDARD_RIGHTS_READ | TOKEN_QUERY',
@@ -103,6 +103,136 @@ test('a compose list item and a Kubernetes name and value pair hide only the val
       '  - name: DB_PASSWORD\n  - name: LOG_FORMAT\n    value: information1',
     ]) expect(scrub(shown(text)).text).toBe(shown(text))
   }
+})
+
+test('a value never comes from the next line, and a line break before a quoted literal is still read', () => {
+  const next = 'NEXT_PUBLIC_URL=http://localhost:3000'
+  for (const before of ['', ...SHOWN_BY]) for (const text of [
+    `${before}API_TOKEN=\n${before}${next}`, `${before}API_TOKEN=\r\n${before}${next}\r\n`, `${before}DB_PASSWORD = \n\n${before}${next}`,
+    `${before}password=\n${before}name=abcdefgh1`, `${before}  - name: API_TOKEN\n${before}    value:\n${before}${next}`,
+  ]) expect(scrub(text).text).toBe(text)
+  for (const text of [
+    'API_TOKEN=\n\n\n"some-long-name": 1', 'password:\n  "description": 1', "secret:\n  'first-long-key':\n    a: 1", 'API_TOKEN\n=abcdefghijklmnop',
+    'Authorization: Bearer\nrequest-id-0123456789abcdef',
+  ]) expect(scrub(text).text).toBe(text)
+  const pw = 'hunter2' + 'hunter2x'
+  for (const line of ['const token =\n  "PW"', '"password":\n    "PW"', "headers.secret =\r\n\t'PW'"])
+    expect(scrub(line.replace('PW', pw)).text).toBe(line.replace('PW', tag('secret-value')))
+})
+
+test('a value may hold #, $ and < after its first character, and a reference, comment, placeholder or closing tag stays', () => {
+  const hidden = tag('secret-value')
+  for (const pw of ['ab#Zk7Qm2xWv9', 'Zk7$Qm2xWv9Lp4', 'Zk7Qm2x<Wv9Lp4', 'Zk7#$<#$Qm2xWv9', 'Zk7Qm2xWv9Lp4$']) {
+    for (const form of ['DB_PASSWORD=PW', 'DB_PASSWORD="PW"', '+API_TOKEN=PW', '      - DB_PASSWORD=PW', 'db:\n  password: PW\n', '{"password": "PW"}', "token = 'PW'", '  - name: DB_PASSWORD\n    value: PW'])
+      expect(scrub(form.replace('PW', () => pw)).text).toBe(form.replace('PW', hidden))
+    expect(scrubDeep({ password: pw }, [])).toEqual({ password: hidden })
+  }
+  expect(scrub('{"password": "Zk7{Qm2xWv9"}').text).toBe(`{"password": "${hidden}"}`)
+  expect(scrub('<event>DB_PASSWORD=ab#Zk7Qm2x</event>').text).toBe(`<event>DB_PASSWORD=${hidden}</event>`)
+  expect(scrub('<event>password: ab#Zk7Qm2x</event>').text).toBe(`<event>password: ${hidden}</event>`)
+  for (const text of [
+    'API_TOKEN=${VAR}suffix12345', 'API_TOKEN="${VAR}suffix12345"', 'API_TOKEN=app-${CI_TOKEN}-suffix', 'API_TOKEN=$(cat token.txt)', 'password: ${DB_PASS_1}suffix', 'API_TOKEN=#12345678901', 'API_KEY=<your-key-here-1>',
+    '{"token": "${TOKEN_1}suffix"}', '{"token": "user-{id}-token1"}', 'token = "user-#{user.id}-token"', '{"token": "{{ token }}"}', 'token: "{{.Values.token1}}"',
+  ]) expect(scrub(text).text).toBe(text)
+  for (const value of ['${TOKEN_1}suffix', '<your-key-here>', 'user-{id}-token1']) expect(scrubDeep({ token: value }, [])).toEqual({ token: value })
+})
+
+test('a lower-case name = value line hides its value, code behind the same form stays', () => {
+  const v = 'Ab1'.repeat(8)
+  for (const before of ['', ...SHOWN_BY]) {
+    for (const head of ['aws_secret_access_key = ', '//registry.npmjs.org/:_authToken=', 'spring.datasource.password=', 'password=', '  secret_key = '])
+      expect(scrub(before + head + v).text).toBe(before + head + tag('secret-value'))
+    for (const line of ['token = config.auth.token1', 'token = getToken2(request)', 'token = user_token', 'secret-token==1.2.345678', 'token => handler12345', 'password = ${DB_PASS_1}'])
+      expect(scrub(before + line).text).toBe(before + line)
+  }
+})
+
+test('dashed, camel case and passphrase names, a connection string and a Dockerfile line hide only the value', () => {
+  const v = 'Ab1'.repeat(8)
+  const hidden = tag('secret-value')
+  for (const form of ['secret_key: @@', 'api-key: @@', '> X-API-Key: @@', '{"secretKey": "@@"}', '{"x-api-key": "@@"}', '{"passphrase": "@@"}', "secret_key = '@@'", 'SSH_PASSPHRASE=@@',
+    'Server=db;User Id=sa;Password=@@;Encrypt=true', '"Server=db;Pwd=@@"', 'Password=@@;Server=db', 'ENV DB_PASSWORD=@@', 'ARG NPM_TOKEN="@@"', 'Dockerfile:3:ENV DB_PASSWORD=@@'])
+    expect(scrub(form.replace('@@', v)).text).toBe(form.replace('@@', hidden))
+  expect(scrub('SSH_PASSPHRASE=correcthorse').text).toBe('SSH_PASSPHRASE=' + hidden)
+  expect(scrubDeep({ secretKey: v, 'x-api-key': v, passphrase: v, publicKey: v }, [])).toEqual({ secretKey: hidden, 'x-api-key': hidden, passphrase: hidden, publicKey: v })
+  for (const text of ['ENV NODE_ENV=production-build', 'a.password=b1.value2;c()', ';password=getPassword1(a);', 'password=short1;', ';password=yourpassword;'])
+    expect(scrub(text).text).toBe(text)
+})
+
+test('the end of a private key hides the lines above it, and nothing else', () => {
+  const body = Array.from({ length: 4 }, (_, at) => `Zk7${at}`.repeat(16))
+  const end = '-----END RSA ' + 'PRIVATE KEY-----'
+  const hidden = tag('private-key')
+  for (const before of ['', 'my.txt-12-', '     3\t', '+', '    '])
+    expect(scrub(['first line', ...[...body, 'Qw==', end].map(line => before + line), 'after'].join('\n')).text).toBe(`first line\n${before}${hidden}\nafter`)
+  expect(scrub(`${body[0]}\r\n${end}\r\n`).text).toBe(`${hidden}\r\n`)
+  // PGP writes a checksum line last.
+  expect(scrub(`\n${body[0]}\nAb12\n=x1Yz\n-----END PGP ${'PRIVATE KEY'} BLOCK-----`).text).toBe(`\n${hidden}`)
+  for (const text of [`A key ends with this line\n${end}`, `${body[0]}\n-----END CERTIFICATE-----`, `${body[0]}\n\n${end}`, end, `done\n${end}`, `${body[0]}\nab\ncd\nef\n${end}`]) expect(scrub(text).text).toBe(text)
+})
+
+test('hostile text takes time in proportion to its length', () => {
+  const rep = (part: string, size = 400_000) => part.repeat(Math.ceil(size / part.length)).slice(0, size)
+  // The engine skips a rule when a character it needs is nowhere in the text, so every text also holds one line for each rule.
+  const value = 'Zk7Qm2x' + 'Wv9Lp4'
+  const lines = [`DB_PASSWORD=${value}`, `"password": "${value}"`, `token: ${value}`, `https://u:${value}@h.test/?token=${value}`, `x ey${value.repeat(2)}.ey${value.repeat(2)}.${value}`, '- name: DB_PASSWORD', `  value: ${value}`, ''].join('\n')
+  for (const text of [rep('w-'), rep('TOKEN'), rep('PASSWORD'), 'name: ' + rep('TOKEN'), rep('?token='), rep('a+'), rep('\n'), rep('\r\n'), rep(' \n'), rep('-eyAAAAAAAAAAAAAAAAA'), rep('hvs.'), rep('password='), rep(';password=a1'), rep('AAAA\n') + '-----END PRIVATE' + ' KEY-----', rep('TOKEN='), rep('a.token'),
+    rep(`${'a -'.repeat(66)}\n`), 'token: ' + rep('a.'), 'x:1:TOKEN = 1' + rep('a.')]) {
+    const started = performance.now()
+    expect(scrub(`${lines}${text}\n${lines}`).text).not.toContain(value)
+    // Each takes well under 0.3 seconds on the machine this was written on. Before, several took minutes.
+    expect({ text: text.slice(0, 20), isSlow: performance.now() - started > 3000 }).toEqual({ text: text.slice(0, 20), isSlow: false })
+  }
+})
+
+test('a name that ends in _FILE, _PATH or _NAME and a constant in code are not secrets, a URL and a plain password are', () => {
+  const hidden = tag('secret-value')
+  for (const before of ['', ...SHOWN_BY]) {
+    for (const line of ['POSTGRES_PASSWORD_FILE=/run/secrets/db_password', '- POSTGRES_PASSWORD_FILE=/run/secrets/db_password', 'AWS_SECRET_NAME=prod/app/database1', 'VAULT_SECRET_PATH=secret/data/app1',
+      `  - name: AWS_SECRET_NAME\n${before}    value: prod/app/database1`, 'X_TOKEN = C.NL80211_X_TOKEN', 'API_TOKEN = os.environ.get("API_TOKEN_2")', 'API_TOKEN = load_token(path, 1)', 'API_TOKEN = settings.API_TOKEN,'])
+      expect(scrub(before + line).text).toBe(before + line)
+    expect(scrub(before + 'SLACK_TOKEN_URL=https://hooks.corp.test/T012/abc').text).toBe(before + 'SLACK_TOKEN_URL=' + hidden)
+    expect(scrub(before + 'DB_PASSWORD_FILENAME=hunter2hunter2').text).toBe(before + 'DB_PASSWORD_FILENAME=' + hidden)
+  }
+  for (const value of ['correcthorsebattery', 'Zk7Qm2xWv9Lp4', 'C_NL80211_X', 'Zk7(Qm2xWv9', 'https://a.corp.test/x']) expect(scrub('DB_PASSWORD = ' + value).text).toBe('DB_PASSWORD = ' + hidden)
+  expect(scrub('X_TOKEN=C.NL80211_X_TOKEN').text).toBe('X_TOKEN=' + hidden)
+})
+
+test('a value with no digit after a spaced = is code only behind a prefix', () => {
+  for (const line of ['API_TOKEN = DefaultTokenValue', 'TOKEN_URI = "https://a.corp.test/v1x2y3z4"', 'API_TOKENS = [TOKEN_A1,TOKEN_B2]']) {
+    expect(scrub('a.py:3:' + line).text).toBe('a.py:3:' + line)
+    expect(scrub(line).text).toContain(tag('secret-value'))
+  }
+})
+
+test('a global option before the subcommand does not hide a command that prints secrets', () => {
+  for (const c of ['kubectl -n prod get secret db -o yaml', 'kubectl --context x --namespace=y get secrets', 'kubectl --context x config view --raw', 'aws --profile prod secretsmanager get-secret-value --secret-id x',
+    'aws --profile "my prod" --no-cli-pager --region eu-central-1 ssm get-parameter --name x --with-decryption', 'aws --profile prod configure get aws_secret_access_key', 'gcloud --project x secrets versions access latest --secret=db',
+    'gcloud --account x auth print-access-token', 'vault -address=https://v kv get secret/x', 'vault -namespace x read secret/x', 'doppler -p x secrets', 'doppler --project x secrets download', 'git -C x credential fill', 'git -c a.b=c -C "my dir" credential fill'])
+    expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: expect.stringContaining('prints secrets') })
+  for (const c of ['kubectl -n secret get pods', 'kubectl -n prod get pods', 'aws --profile prod configure list', 'aws --profile prod s3 ls', 'gcloud --project x secrets list', 'vault policy read x', 'doppler run -- npm run secrets',
+    'git commit -m "stop calling git credential fill"', 'git log --grep "credential fill"', 'git -C x config --get credential.helper'])
+    expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: undefined })
+})
+
+test('echo of a variable that ends in _PASS, _AUTH or _PWD is refused, PWD and names that only look like one are not', () => {
+  for (const c of ['echo $DB_PASS', 'printf "%s" "${REDISCLI_AUTH}"', 'echo $MYSQL_PWD', 'cat <<< "$DB_PASS"', 'echo $SSH_PASSPHRASE']) expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: expect.stringContaining('prints secrets') })
+  for (const c of ['echo $PWD', 'echo "$OLDPWD"', 'echo $AUTHOR', 'echo $BYPASS', 'echo "$PASS passed, $FAIL failed"', 'echo $GIT_AUTHOR_NAME', 'echo $DB_PASSES']) expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: undefined })
+})
+
+test('a test for a credential file runs behind if, while and !, and what follows it is still read', () => {
+  for (const c of ['if [ -f .env ]; then echo yes; fi', 'if [ ! -f .env ]; then exit 1; fi', 'if test -f .env; then echo yes; fi', '! test -f .env', 'while ! [ -f .env ]; do sleep 1; done', 'until test -f .env; do sleep 1; done', '[ -f .env ] && [ -s .env ]'])
+    expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: undefined })
+  for (const c of ['if cat .env; then echo yes; fi', 'if [ -f .env ]; then cat .env; fi', '! cat .env', 'while read l; do echo $l; done < .env', 'if grep x .env; then echo; fi', 'if [ -f .env ]; then echo .env | xargs cat; fi', 'if [ "$(cat .env)" ]; then echo; fi'])
+    expect({ c, reason: secretCommand(c, HOME) }).toEqual({ c, reason: expect.stringContaining('is a credential file') })
+})
+
+test('an Edit whose old_string holds a tag is told to leave the value out, one that writes a tag is told it would replace the value', async ($, on) => {
+  on('tool.call', () => ({ result: 'ran' }) as never)
+  const edit = async (old_string: string, new_string: string) => (await $.tool.call({ tool: 'Edit', file_path: '/w/a.txt', old_string, new_string })).deny
+  expect(await edit(`A=${tag('secret-value')}\nB=1`, 'B=2')).toContain('old_string holds a hidden-value tag. The file holds the real value')
+  expect(await edit('A=1', `A=${tag('secret-value')}`)).toContain('would write a hidden-value tag')
+  expect(await edit('A=1', 'A=2')).toBeUndefined()
 })
 
 test('names ending in AUTH or PASS hide their value', () => {
@@ -136,7 +266,8 @@ test('passwords, YAML values, auth headers, URL credentials and HAR headers hide
     [`{"name": "Cookie",\n "value": "sid=${pw}; theme=dark"}`, `{"name": "Cookie",\n "value": "${tag('secret-value')}"}`],
   ] as [string, string][]) expect(scrub(text).text).toBe(hidden)
   for (const text of [
-    `API_TOKEN=${pw}`,
+    'API_TOKEN=q7q7q7q',
+    'API_TOKEN=shortvalue',
     'PWD=/Users/me/project',
     'OLDPWD=/Users/me/project',
     'GOOGLE_APPLICATION_CREDENTIALS=/home/me/sa.json',
