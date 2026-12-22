@@ -35,47 +35,60 @@ const SECRET_RULES: readonly [string, RegExp][] = [
 
 // What a listing puts before a line it shows: grep and rg (`a.txt:1:`, `a.txt:`, `HEAD:a.txt:1:`, `a.txt-3-` for a context line, a path
 // with a space only beside a line number), diff (`+`, `-`, `> `, `< `) and numbered text (`12<tab>`, bat's `12 ` and `12 │ `).
-// A path here holds no quote, brace or `=`, so code and JSON are not read as one. The last part wants a name's `=` or `:` close
-// by, so a long line costs little.
-const SHOWN_BY = String.raw`(?<shownBy>(?:(?:[^\s:"'{=]+:){1,4}|[^\s:"'{=][^\n:"'{=]*:\d+:(?:\d+:)?|(?:[^\s:"'{=][^\n:"'{=]{0,200}?-)?\d+-| ?[+-]{1,2}|[<>] |[ \t]*\d+(?:[ \t]| *[│→]))[ \t]*(?=[^\n:=]{0,120}[:=]))`
+// A path here holds no quote, brace or `=`, so code and JSON are not read as one.
+const SHOWN_BY = String.raw`(?<shownBy>(?:(?:[^\s:"'{=]+:){1,4}|[^\s:"'{=][^\n:"'{=]*:\d+:(?:\d+:)?|(?:[^\s:"'{=][^\n:"'{=]{0,200}?-)?\d+-| ?[+-]{1,2}|[<>] |[ \t]*\d+(?:[ \t]| *[│→]))[ \t]*)`
+
+// The rest of a value after its first character. #, $ and < start a comment, a $reference and a <placeholder> only at the front, but
+// a `${…}` part ends the value, and so does a closing tag (`</event>`).
+const REST = String.raw`(?:[^\s"'<$]|<(?!\/)|\$(?![{(]))`
+// These names say where a secret is: POSTGRES_PASSWORD_FILE, AWS_SECRET_NAME.
+const NOT_A_PLACE = String.raw`(?!\w*_(?:FILE|PATH|NAME)\b)`
 
 // .env style: UPPER_CASE name, unquoted or quoted value, not a $reference or <placeholder>. A leading quote is a list item
 // (`"POSTGRES_PASSWORD=…",` in docker inspect). AUTH and PASS count only as the last whole word (REDISCLI_AUTH, DB_PASS),
 // so AUTHOR, BYPASS and GOOGLE_OAUTH stay; PWD needs a prefix, so the shell's PWD and OLDPWD stay.
 // Passwords are often short, so they hide from 8 characters and other secrets from 12. An opening tag may come first: the first
 // line a Monitor watch reports reaches the model as `<event>DB_PASSWORD=…`.
-// A dash before the name is a list item, the usual form in a compose file (`- DB_PASSWORD=…`).
+// A dash before the name is a list item, the usual form in a compose file (`- DB_PASSWORD=…`). ENV and ARG are a Dockerfile's.
 const envLine = (name: string, min: number) =>
-  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:\s*|${SHOWN_BY})(?<item>-[ \t]+)?["']?(?:export\s+)?(?:${name})\s*=\s*["']?)(?<value>[^\s"'#$<]{${min},})`, 'gm')
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[^\S\r\n]*|${SHOWN_BY})(?<item>-[ \t]+)?["']?(?:(?:export|ENV|ARG)[ \t]+)?${NOT_A_PLACE}(?:${name})[ \t]*=[ \t]*["']?)(?<value>[^\s"'#$<]${REST}{${min - 1},})`, 'gm')
 // Kubernetes: `- name: DB_PASSWORD` with its `value:` on the next line. `{{ … }}` is a template's reference.
 const nameAndValue = (name: string, min: number) =>
-  new RegExp(String.raw`(?<head>\bname:[ \t]+["']?(?:${name})["']?[ \t]*\r?\n(?:[ \t]*|${SHOWN_BY})value:[ \t]+["']?)(?<value>[^\s"'#$<{]{${min},})`, 'g')
-// code, JSON: a quoted literal assigned to a secret-shaped name
+  new RegExp(String.raw`(?<head>\bname:[ \t]+["']?${NOT_A_PLACE}(?:${name})["']?[ \t]*\r?\n(?:[ \t]*|${SHOWN_BY})value:[ \t]+["']?)(?<value>[^\s"'#$<{]${REST}{${min - 1},})`, 'g')
+// code, JSON: a quoted literal assigned to a secret-shaped name. A formatter may put the literal on the next line, but a quoted word
+// with a colon after it there is the next key of a YAML map. A `{name}` part means a template. The name is searched from the
+// start of its word only: from every place in it, a long `w-w-w-…` would take quadratic time.
 const quotedLiteral = (name: string, min: number) =>
-  new RegExp(String.raw`(?<head>["']?\b[\w.-]*(?:${name})["']?\s*[:=]\s*(["']))(?<value>[^"'\s$<{]{${min},})(?=\2)`, 'gi')
+  new RegExp(String.raw`(?<head>(?<![\w.-])[\w.-]*(?:${name})["']?\s*[:=](?:[ \t]*|\s*(?!["'][^"'\n]*["'][ \t]*:))(["']))(?<value>[^"'\s$<{](?:[^"'\s<{]|<(?!\/)|\{(?![^"'\s{}]*\})){${min - 1},})(?=\2)`, 'gi')
 
 // Only the value is hidden; the name stays so the model knows the key exists.
-const KEY_NAMES = String.raw`[A-Z0-9_]*(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?AUTH`
-const PASSWORD_NAMES = String.raw`[A-Z0-9_]*(?:PASSWORD|PASSWD)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?PASS|[A-Z0-9_]*_PWD`
+// The look-ahead finds the word once, so a long `TOKENTOKEN…` is not read again from each of them.
+const KEY_NAMES = String.raw`(?=[A-Z0-9_]*(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL))[A-Z0-9_]+|(?:[A-Z0-9_]*_)?AUTH`
+const LITERAL_KEYS = 'secret|token|(?:api|access|private|secret)[_-]?key'
+const LITERAL_PASSWORDS = 'password|passwd|passphrase'
+const PASSWORD_NAMES = String.raw`(?=[A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE))[A-Z0-9_]+|(?:[A-Z0-9_]*_)?PASS|[A-Z0-9_]*_PWD`
 const ASSIGNMENTS = [
   envLine(KEY_NAMES, 12),
   envLine(PASSWORD_NAMES, 8),
   nameAndValue(KEY_NAMES, 12),
   nameAndValue(PASSWORD_NAMES, 8),
-  quotedLiteral('secret|token|api_?key|access_?key|private_?key', 12),
-  quotedLiteral('password|passwd', 8),
-  // YAML: an unquoted value that runs to the end of the line. It needs a digit, and code punctuation or a dotted name
-  // (`token: getToken(a),`, `password: config.db.password1`, `token: res.tokens[0]`) or a type (`token: Uint8Array`) means it is code.
-  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[ \t]*|${SHOWN_BY})(?:-[ \t]+)?[\w.-]*(?:secret|token|password|passwd|api_?key|access_?key|private_?key)[ \t]*:[ \t]+)(?<value>(?=\S*\d)(?![A-Za-z_]\w*(?:\.\w+)+[ \t\r]*$|(?:(?:big)?u?int|float)\d+(?:clamped)?array\b)[^\s(,;{[\]$<#"']{8,})(?=(?:<\/[\w-]+>)?[ \t\r]*$)`, 'gim'),
+  quotedLiteral(LITERAL_KEYS, 12),
+  quotedLiteral(LITERAL_PASSWORDS, 8),
+  // YAML, ini, .npmrc, Java properties: an unquoted value that runs to the end of the line. It needs a digit, and code punctuation
+  // or a dotted name (`token: getToken(a),`, `password: config.db.password1`, `token: res.tokens[0]`) or a type (`token: Uint8Array`)
+  // means it is code.
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[ \t]*|${SHOWN_BY})(?:-[ \t]+)?(?:\/\/\S{1,200}:)?[\w.-]*(?:${LITERAL_KEYS}|${LITERAL_PASSWORDS})[ \t]*(?::[ \t]+|=(?![=>])[ \t]*))(?<value>(?=\S*\d)(?![A-Za-z_]\w*(?:\.\w+)+[ \t\r]*$|(?:(?:big)?u?int|float)\d+(?:clamped)?array\b)[^\s(,;{[\]$<#"'](?:[^\s(,;{[\]<"']|<(?!\/)){7,})(?=(?:<\/[\w-]+>)?[ \t\r]*$)`, 'gim'),
   // the password in a connection URL: redis://:pass@host, postgres://user:pass@host; it runs to the last @
-  /(?<head>\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)(?<value>[^\s/$<{[][^\s/]{7,})(?=@)/gi,
+  /(?<head>(?<![\w+.-])[\w+.-]*:\/\/[^\s:/@]*:)(?<value>[^\s/$<{[][^\s/]{7,})(?=@)/gi,
+  // the password in a connection string: `Server=db;Password=…;`. A digit, and neither a dotted name nor a call, as in minified code
+  /(?<head>(?:;[ \t]*(?:password|pwd)=|(?<![\w.$=-])(?:password|pwd)=(?=[^\s;"']{8,200};)))(?<value>(?=[^\s;"']{0,200}\d)(?!\w+(?:\.\w+)+[;"'\s]|[\w.]+\()[^\s;"'#$<{][^\s;"']{7,})/gi,
   // a HAR header or cookie value
   /(?<head>"name"\s*:\s*"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)"\s*,\s*"value"\s*:\s*")(?<value>(?:[^"\\]|\\.){8,})(?=")/gi,
   // an Authorization header's credential, quoted or escaped in code and JSON; `Bearer YOUR_TOKEN` has no digit, so it
   // stays, and "basic" or "bearer" in prose has no header name
-  /(?<head>\bauthorization[\\"'\x60]*\s*[:=]\s*[\\"'\x60]*(?:bearer|basic)\s+)(?<value>(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[A-Za-z])[\w.~+/=-]{20,})/gi,
-  // a credential in a URL query
-  /(?<head>[?&](?:access_token|refresh_token|id_token|token|api_?key|client_secret|sig|signature|x-amz-signature|x-amz-security-token)=)(?<value>(?=[^\s&#"'<>$]*\d)[^\s&#"'<>$]{12,})/gi,
+  /(?<head>\bauthorization[\\"'\x60]*\s*[:=]\s*[\\"'\x60]*(?:bearer|basic)[ \t]+)(?<value>(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[A-Za-z])[\w.~+/=-]{20,})/gi,
+  // a credential in a URL query; the search for a digit is bounded, because `?token=?token=…` starts one at every name
+  /(?<head>[?&](?:access_token|refresh_token|id_token|token|api_?key|client_secret|sig|signature|x-amz-signature|x-amz-security-token)=)(?<value>(?=[^\s&#"'<>$]{0,500}\d)[^\s&#"'<>$]{12,})/gi,
 ]
 
 const tag = (rule: string) => `[secret-guard: ${rule}]`
@@ -89,6 +102,11 @@ const hideable = (value: string) => !isExample(value) && !value.includes('[secre
 const WORD = String.raw`(?:[a-z]{1,14}(?:\d{1,5}[a-z]{0,14})?|\d{1,5}[a-z]{0,14})`
 const SHOWN_CODE = new RegExp(String.raw`^(?:(?:0x[\da-f]+|\d+)\W*$|https?:|[\w.:%]*[([{]|_*${WORD}(?:[._:-]+${WORD})+\W*$)`, 'i')
 const isShownCode = (head: string, value: string) => /\s=\s*["']?$/.test(head) && (!/\d/.test(value) || SHOWN_CODE.test(value))
+// In a whole file only a dotted name or a call after a spaced `=` is code (`X_TOKEN = C.X_TOKEN`, `= os.environ.get(`), since
+// `DB_PASSWORD = correcthorsebattery` is a password. A call's value ends in punctuation, where the quote or the space cut it.
+const NAME = String.raw`_*[a-z]{1,14}(?:\d{1,5}[a-z]{0,14})?(?:_+${WORD})*`
+const CODE = new RegExp(String.raw`^${NAME}(?:(?:\.${NAME})+[,;)]*|(?:\.${NAME})*[([](?:.*[(),;:[\]])?)$`, 'i')
+const isCode = (head: string, value: string) => /\s=[ \t]*$/.test(head) && CODE.test(value)
 
 // Hides the known key formats.
 const scrubKeys = (text: string, rules: string[]) => {
@@ -104,6 +122,23 @@ const scrubKeys = (text: string, rules: string[]) => {
   return out
 }
 
+// The end of a private key whose start is not in the text, as in a Read from the middle of the file: from its END line upward, every
+// line that ends in base64, behind what a listing puts before it. Only the last two may be short (a rest and PGP's checksum).
+const KEY_END = /-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----/g
+const KEY_LINE = /^(?:.{0,300}[:-]\d+[:-]|\S{0,300}:|[ \t]*\d+(?:[ \t]| *[│→])|[<>+-])?[ \t"']*([A-Za-z0-9+/=]+)[ \t"',\\nr\r]*$/
+const keyTails = (text: string): Span[] => [...text.matchAll(KEY_END)].flatMap(end => {
+  let start = -1
+  let lineStart = text.lastIndexOf('\n', end.index) + 1
+  for (let count = 0; lineStart > 0; count++) {
+    const from = text.lastIndexOf('\n', lineStart - 2) + 1
+    const run = lineStart - from > 1000 ? undefined : KEY_LINE.exec(text.slice(from, lineStart - 1))?.[1]
+    if (run === undefined || (run.length < 40 && count > 1)) break
+    if (run.length >= 40) start = from + text.slice(from, lineStart - 1).lastIndexOf(run)
+    lineStart = from
+  }
+  return start < 0 ? [] : [span(start, end.index + end[0].length - start, 'private-key')]
+})
+
 type Span = { start: number; end: number; rule?: string }
 const span = (start: number, length: number, rule?: string): Span => ({ start, end: start + length, rule })
 
@@ -115,10 +150,11 @@ export const scrub = (text: string): { text: string; rules: string[] } => {
   // format, so the example check does not apply to it. A tag already in the text is a span without a rule, so it stays whole.
   const spans = [...known.matchAll(/\[secret-guard: [a-z0-9-]+\]/g)].map(match => span(match.index, match[0].length))
   const tags = spans.length
+  spans.push(...keyTails(known))
   for (const pattern of ASSIGNMENTS) for (const match of known.matchAll(pattern)) {
     const { head = '', value = '', shownBy, item } = match.groups ?? {}
     // A dash can also be a diff's removed line.
-    if (hideable(value) && !((shownBy || item) && isShownCode(head, value))) spans.push(span(match.index + head.length, value.length, 'secret-value'))
+    if (hideable(value) && !isCode(head, value) && !((shownBy || item) && isShownCode(head, value))) spans.push(span(match.index + head.length, value.length, 'secret-value'))
   }
   for (const [rule, pattern] of project?.patterns ?? [])
     for (const match of known.matchAll(pattern)) spans.push(span(match.index, match[0].length, rule))
@@ -147,11 +183,11 @@ export const scrub = (text: string): { text: string; rules: string[] } => {
 
 // A string field named like a secret is hidden whole. Paging cursors are named like tokens but are not secrets, and neither is
 // fetch's `credentials: 'same-origin'` (its other modes, omit and include, are too short to hide).
-const SECRET_FIELD = /(?:secret|token|password|passwd|api_?key|access_?key|private_?key|credentials?|(?:^|[_-])auth|[_-]pwd)$/i
+const SECRET_FIELD = /(?:secret|token|password|passwd|passphrase|(?:api|access|private|secret)[_-]?key|credentials?|(?:^|[_-])auth|[_-]pwd)$/i
 const CURSOR_FIELD = /(?:page|pagination|next|sync|continuation)_?token$/i
 const secretField = (key: string, value: unknown) =>
   typeof value === 'string' && SECRET_FIELD.test(key) && !CURSOR_FIELD.test(key) && value !== 'same-origin' &&
-  /^[^\s$<{]{8,}$/.test(value) && !/^\d+$/.test(value) && hideable(value)
+  /^[^\s$<{](?:[^\s{]|\{(?![^\s{}]*\})){7,}$/.test(value) && !/^\d+$/.test(value) && hideable(value)
 
 // Rewrites every string inside a value, keeping its shape.
 export const scrubDeep = <T>(value: T, found: string[]): T => {
@@ -242,7 +278,11 @@ export const sensitivePath = (path: string, home: string, rules = activePaths, b
   return rules.some(r => r.test(p, budget))
 }
 
-const SECRET_NAME = String.raw`[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)`
+const SECRET_NAME = String.raw`[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)`
+// Options between a program and its subcommand, each with a value or without one: `kubectl -n prod get secret`. Only options, so that
+// `git commit -m "… credential fill"` runs.
+const OPTIONS = String.raw`(?:\s+-\S*(?:\s+(?:"[^"]*"|'[^']*'|[^\s"'-]\S*))?)*\s+`
+const after = (program: string, subcommand: string) => new RegExp(`^${program}${OPTIONS}(?:${subcommand})`)
 
 const SECRET_COMMANDS: readonly RegExp[] = [
   /^(printenv|compgen -v)\b/, /^(set|export|export -p)$/,
@@ -252,19 +292,20 @@ const SECRET_COMMANDS: readonly RegExp[] = [
   /^ansible-vault (view|decrypt)\b/,
   // pass prints an entry by default; listing, managing and copying to the clipboard do not.
   /^pass(?=\s+\S)(?!\s+(ls|list|find|search|insert|add|rm|remove|delete|mv|rename|cp|copy|git|init|help|version|edit|--help|--version)(\s|$))(?!.*\s(-c\d*|--clip(=\d+)?)(\s|$))/,
-  /^gcloud secrets versions access\b/, /^az keyvault secret (show|download)\b/,
+  after('gcloud', String.raw`secrets versions access\b|auth (?:application-default )?print-(?:access|identity)-token\b`), /^az keyvault secret (show|download)\b/,
   /^security (find-generic-password|find-internet-password|dump-keychain)\b/,
   /^gh auth (token|status .*(-t|--show-token))\b/,
-  /^aws (configure (get|export-credentials)|sts get-session-token|secretsmanager get-secret-value|ssm get-parameters?\b.*--with-decryption)/,
-  /^gcloud auth (application-default )?print-(access|identity)-token\b/,
+  after('aws', String.raw`configure (?:get|export-credentials)|sts get-session-token|secretsmanager get-secret-value|ssm get-parameters?\b.*--with-decryption`),
   /^az account get-access-token\b/,
-  /^kubectl (config view .*--raw|get secrets?\b)/,
+  after('kubectl', String.raw`config view .*--raw|get secrets?\b`),
   // credential.helper names the helper program, not a secret.
-  /^git (credential fill|config .*--get.*credential(?!\.helper\b))/,
-  /^(vault (read|kv get)|doppler secrets|heroku auth:token)\b/,
+  after('git', String.raw`credential fill|config .*--get.*credential(?!\.helper\b)`),
+  after('vault', String.raw`(?:read|kv get)\b`), after('doppler', String.raw`secrets\b`), /^heroku auth:token\b/,
   // Global options can come before the subcommand (`bw --session x get …`). A session key opens the whole vault, so the
   // commands that print one count too.
   /^bw\b(?=.*\s(get|export|receive|unlock)\b|.*\slist\s+items\b)/,
+  // Upper case and an underscore, since `echo "$PASS passed"`, $PWD and $AUTHOR are no secrets.
+  /^(echo|printf|print)\b.*\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b|<<<\s*["']?\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b/,
   /^op\b(?=.*\s(read|inject|signin)\b|.*\sdocument\s+get\b|.*\sitems?\s+get\b.*\s--(reveal|otp|format)\b)/,
   new RegExp(String.raw`^(echo|printf|print)\b.*\$\{?${SECRET_NAME}|<<<\s*["']?\$\{?${SECRET_NAME}`, 'i'),
 ]
@@ -335,7 +376,8 @@ const withoutProse = (segment: string, head: string) =>
 const readWords = (seg: string, head: string, text: string, passesOutput: boolean, keepsQuoted = false): string[] | undefined => {
   const words = pathWords(withoutJqFilter(text), keepsQuoted)
   // The command comes from the head: pathWords splits `ls=1 cat .env` at `=`, so its first word is `ls`.
-  const cmd = head.split(/\s+/)[0] ?? ''
+  // `if`, `while` and `!` can stand before a test (`if [ ! -f .env ]; then`).
+  const cmd = head.replace(/^(?:(?:if|elif|while|until|!)\s+)+(?=(?:test|\[)\s)/, '').split(/\s+/)[0] ?? ''
   if (NON_READING.has(cmd) && !passesOutput && !(cmd === 'ssh-keygen' && /\s-[a-zA-Z]*i/.test(head))) return undefined
   const keys = sshKeys(words, pathWords(seg, keepsQuoted).length - pathWords(head, keepsQuoted).length)
   const read = words.filter((_, index) => !keys.has(index))
@@ -410,6 +452,7 @@ const sendsSecret = (args: Record<string, unknown>) =>
 
 const READ_HINT = `Do not try another way to read it. To learn whether a .env-style file sets a variable, call ${ENV_CHECK_TOOL} (load it with ToolSearch first), which never shows the value. Otherwise use a template such as .env.example, or ask the user to run the step and share only what is safe.`
 const SEND_HINT = 'Take the secret out of the call. If the step needs it, ask the user to run it themselves.'
+const OLD_HINT = 'The file holds the real value there, so the text cannot match. Use an old_string that leaves out the hidden value, such as the lines before or after it.'
 const FAILED_HINT = 'Do not retry it the same way. Tell the user, who can run the step themselves.'
 const RAN_HINT = 'Do not run it again. Check its effect another way, or tell the user it may have run.'
 const WRITE_HINT = 'That would replace the real value with the tag. Change only what you need and leave hidden values untouched, or ask the user to make the change.'
@@ -429,6 +472,7 @@ const BLOCKED = {
   commandFile: 'credential file in a command',
   tooMany: 'too many file checks',
   tooMuch: 'too much glob matching',
+  oldTag: 'hidden-value tag in old_string',
   send: 'would send a secret',
   tag: 'would write a hidden-value tag',
   failedBefore: 'check failed before the call',
@@ -527,8 +571,8 @@ const searchPattern = (head: string) => {
 }
 
 // The words that a command reads, as paths: home spelled out, under a plain `cd` before them. A word with `$` or a backtick is
-// left out, an option too, and so is all that echo and printf get, since they open nothing. A quoted word comes whole. The
-// pattern of a search is not a file, and neither is a name that `find` only prints.
+// left out, an option too, and so is all that echo and printf get, since they open nothing. A quoted word comes whole. A name that
+// `find` only prints is no file read.
 const fileWords = (command: string) => {
   const runnable = withoutHeredocs(command)
   const passesOutput = PASSES_OUTPUT.test(runnable)
@@ -679,7 +723,11 @@ export const register: Register = (on, options) => {
       throw error
     }
     if (!LOCAL_WRITES.has(e.tool) && sendsSecret(args)) return deny(BLOCKED.send, 'this call would send a secret', SEND_HINT)
-    if (writesPlaceholder(e.tool, args)) return deny(BLOCKED.tag, 'this call would write a hidden-value tag', WRITE_HINT)
+    if (writesPlaceholder(e.tool, args)) {
+      return e.tool === 'Edit' && !writesPlaceholder(e.tool, { ...args, old_string: undefined })
+        ? deny(BLOCKED.oldTag, 'old_string holds a hidden-value tag', OLD_HINT)
+        : deny(BLOCKED.tag, 'this call would write a hidden-value tag', WRITE_HINT)
+    }
 
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError) return ran
