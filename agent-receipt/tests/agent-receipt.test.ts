@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { newLedger, noteRun, receipt, record, report, start } from '../hooks/register'
+import { newLedger, noteRun, receipt, record, register, report, start } from '../hooks/register'
 
 const HEADER = "agent-receipt: recorded by Claude Code while this agent's tools ran; the agent did not write this part."
 const HEADER_AGAIN = "agent-receipt: recorded by Claude Code while this agent's tools ran (since its last report); the agent did not write this part."
@@ -171,7 +171,7 @@ test('a command shows its first line, cut at 120 characters without splitting a 
 
 test('an agent that made no calls gets one line', async () => {
   const { begin, ask } = setup()
-  expect(receipt(undefined, { isRepeat: true, texts: [] })).toBe(NO_CALLS_AGAIN)
+  expect(receipt(undefined, { isRepeat: true, masked: new Map() })).toBe(NO_CALLS_AGAIN)
   begin('a1')
   expect((await ask('a1')).text).toBe(lines(NO_CALLS))
 })
@@ -189,47 +189,118 @@ test('a second report covers only the calls since the first', async () => {
   expect((await ask('a2')).text).toBe(lines(NO_CALLS))
 })
 
-test('the receipt is masked, and without the commands when it cannot be', async () => {
-  const { bash, edit, ask } = setup()
-  for (const agent of ['a1', 'a2', 'a3', 'a4']) {
+test('each text of the receipt is masked, and one that cannot be is hidden alone', async () => {
+  const { call, bash, edit, ask } = setup()
+  for (const agent of ['a1', 'a2', 'a3']) {
     bash(agent, 'curl -H "Authorization: hunter2" https://example.com')
     bash(agent, 'npm test', FAILED)
-    edit(agent, '/src/a.ts')
+    edit(agent, '/hunter2/a.ts')
+    edit(agent, '/src/b.ts')
+    call(agent, 'mcp__hunter2__go', {})
   }
 
-  const masked = await ask('a1', async text => text.replaceAll('hunter2', '[REDACTED]'))
-  expect(masked.text).toContain('- ok: curl -H "Authorization: [REDACTED]" https://example.com')
-  expect(masked.text).not.toContain('hunter2')
-
-  const attempts: string[] = []
-  const hidden = await ask('a2', async text => {
-    attempts.push(text)
-    if (text.includes('curl')) throw new Error('could not be masked')
-    return text
-  })
-  // The receipt itself is masked once, without the commands.
-  expect(attempts.filter(text => text.includes('agent-receipt'))).toHaveLength(1)
-  expect(hidden.text).toBe(
+  expect((await ask('a1', async text => text.replaceAll('hunter2', '[REDACTED]'))).text).toBe(
     lines(
       HEADER,
       'Commands: 2 run, 1 failed',
-      'Command texts are hidden: they could not be masked.',
-      '- ok: (command hidden)',
-      '- failed: (command hidden)',
-      'Edited: /src/a.ts',
-      'Other calls: Edit 1',
+      '- ok: curl -H "Authorization: [REDACTED]" https://example.com',
+      '- failed: npm test',
+      'Edited: /[REDACTED]/a.ts, /src/b.ts',
+      'Other calls: Edit 2, mcp__[REDACTED]__go 1',
     ),
   )
 
-  // When only the whole receipt cannot be masked, its command texts go too.
-  const partly = await ask('a4', async text => {
-    if (text.includes('agent-receipt') && text.includes('curl')) throw new Error('could not be masked')
+  const partly = await ask('a2', async text => {
+    if (text.includes('hunter2')) throw new Error('could not be masked')
+    // The others are masked after that one failed.
+    for (let i = 0; i < 9; i++) await null
     return text
   })
-  expect(partly.text).toBe(hidden.text)
+  expect(partly.text).toBe(
+    lines(
+      HEADER,
+      'Commands: 2 run, 1 failed',
+      '- ok: (hidden: could not be masked)',
+      '- failed: npm test',
+      'Edited: (hidden: could not be masked), /src/b.ts',
+      'Other calls: Edit 2, (hidden: could not be masked) 1',
+    ),
+  )
 
-  // A receipt that cannot be masked at all is left off; the report goes on as it was.
-  expect((await ask('a3', async () => { throw new Error('could not be masked') })).text).toBe('All done.')
+  // The counts and the outcomes stay when nothing can be masked.
+  const hidden = (await ask('a3', async () => { throw new Error('could not be masked') })).text
+  expect(hidden).toContain('Commands: 2 run, 1 failed')
+  expect(hidden).not.toContain('hunter2')
+  expect(hidden).not.toContain('npm test')
+  expect(hidden).not.toContain('/src/b.ts')
+})
+
+test('no text the agent chose hides another row', async () => {
+  const { bash, edit, ask } = setup()
+  // The rule for a private key runs over lines, from its first marker to its last.
+  const redact = async (text: string) => text.replaceAll(/-{5}BEGIN KEY-{5}[\s\S]*?-{5}END KEY-{5}/g, '[REDACTED]')
+  bash('a1', 'echo start # -----BEGIN KEY-----')
+  bash('a1', 'npm test', FAILED)
+  bash('a1', 'rm -r build')
+  edit('a1', '/src/a.ts')
+  edit('a1', '/x-----END KEY-----.txt')
+  expect((await ask('a1', redact)).text).toBe(
+    lines(
+      HEADER,
+      'Commands: 3 run, 1 failed',
+      '- ok: echo start # -----BEGIN KEY-----',
+      '- failed: npm test',
+      '- ok: rm -r build',
+      'Edited: /src/a.ts, /x-----END KEY-----.txt',
+      'Other calls: Edit 2',
+    ),
+  )
+
+  // A key that starts in the line that shows and ends in a later one is masked whole.
+  bash('a2', 'echo "-----BEGIN KEY----- hunter2\nhunter3\n-----END KEY-----" > key.pem')
+  // Claude Code masks no text of more than 100,000 characters.
+  bash('a2', `cat > a.txt <<EOF\n${'x'.repeat(200_000)}\nEOF`)
+  const short = async (text: string) => {
+    if (text.length > 100_000) throw new Error('too long')
+    return redact(text)
+  }
+  expect((await ask('a2', short)).text).toBe(lines(HEADER, 'Commands: 2 run, 0 failed', '- ok: echo "[REDACTED]" > key.pem (+2 lines)', '- ok: cat > a.txt <<EOF (+2 lines)'))
+})
+
+test('a receipt that counts an Agent call says that the calls of those agents are not in it', async () => {
+  const { call, ask } = setup()
+  call('a1', 'Agent', { prompt: 'go' })
+  call('a1', 'Read', { file_path: '/a' })
+  expect((await ask('a1')).text).toBe(lines(HEADER, 'Other calls: Agent 1, Read 1', 'The calls of the agents that it started are not in this receipt.'))
+})
+
+test('a Bash call without a command is in the receipt', async ($, on) => {
+  const { begin, call, bash, ask } = host($, on, { refusals: { Bash: 'invalid input', '5': 'invalid input' } })
+  await begin('a1')
+  await call('a1', 'Bash')
+  await call('a1', 'Bash', { command: 5 })
+  await bash('a1', ' ')
+  // The space that a carriage return leaves at the end of a line goes.
+  await bash('a1', 'ls\r\nls -a')
+  expect(await ask('a1')).toBe(
+    lines(HEADER, 'Commands: 2 run, 0 failed, 2 refused (did not run)', '- refused: (no command)', '- refused: (no command)', '- ok: (no command)', '- ok: ls (+1 line)'),
+  )
+})
+
+test('a session that ends between the two hooks of a call leaves it as run', async () => {
+  // The hooks as the mod registers them, driven by hand: no test host can end the session at this point.
+  type Hook = ($: unknown, e: object, next: (e: object) => Promise<object>) => Promise<{ text?: string }>
+  const hooks: Record<string, Hook> = {}
+  register(((event: string, hook: Hook) => void (hooks[event] = hook)) as never, {} as never)
+  const $ = { session: { redact: async (text: string) => text } }
+  const call = { tool: 'Bash', command: 'npm test', agentId: 'a1', tool_use_id: 'id' }
+  await hooks['tool.call']!($, call, async e => {
+    const r = await hooks['tool.run']!($, e, async () => OK)
+    await hooks['session.end']!($, { reason: 'clear', sessionId: 'me' }, async () => ({}))
+    return r
+  })
+  const r = await hooks['agent.report']!($, { agentId: 'a1', text: 'All done.' }, async () => ({ text: 'All done.' }))
+  expect(r.text).toBe(lines(HEADER_PARTIAL, 'Commands: 1 run, 0 failed', '- ok: npm test'))
 })
 
 test('only a command that reached tool.run counts as run', async ($, on) => {
