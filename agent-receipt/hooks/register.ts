@@ -1,6 +1,9 @@
 import type { AgentReportInput, AgentReportResult, EngineInterface, Register, ToolCallInput, ToolCallResult, TurnStartInput } from 'claude-code'
 
 const MAX_COMMAND = 120
+// $.session.redact rejects a longer text.
+const MAX_MASKED = 100_000
+const HIDDEN = '(hidden: could not be masked)'
 const SHOWN_COMMANDS = 12
 const SHOWN_FILES = 15
 // The tools that edit a file, and the input field that names it.
@@ -23,7 +26,7 @@ const LABELS: Record<Outcome, string> = {
 
 // What Claude Code saw one agent's tools do since the agent's last report.
 export type Run = {
-  // The first line of each command, uncut, and how many lines follow it.
+  // Each command, unmasked, and how many lines follow its first one.
   commands: { text: string; more: number; outcome: Outcome }[]
   edited: Set<string>
   // Every call but a Bash call, edits included.
@@ -69,7 +72,7 @@ function outcomeOf(ran: ToolCallResult | undefined, r: ToolCallResult): Outcome 
   // A call that did not reach tool.run was refused, or a mod above this one answered it there.
   if (!ran) return r.deny !== undefined || r.isError ? 'refused' : 'answered'
   // Only a result of Claude Code's own carries a ref.
-  if (ran.deny !== undefined || ran.ref === undefined) return 'answered'
+  if (ran.ref === undefined) return 'answered'
   if (ran.isError) return 'failed'
   if (r.deny !== undefined || r.isError) return 'withheld'
   return (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId !== undefined ? 'background' : 'ok'
@@ -91,8 +94,9 @@ export function record(ledger: Ledger, asked: ToolCallInput, r: ToolCallResult) 
   const outcome = outcomeOf(ran?.r, r)
 
   if (e.tool === 'Bash') {
-    const lines = e.command.trim().split('\n')
-    return void run.commands.push({ text: oneLine(lines[0] ?? '').trimEnd(), more: lines.length - 1, outcome })
+    // A call with bad input is recorded too, so the command can be missing.
+    const lines = typeof e.command === 'string' ? e.command.trim().split('\n').map(oneLine) : []
+    return void run.commands.push({ text: lines.join('\n').slice(0, MAX_MASKED), more: Math.max(0, lines.length - 1), outcome })
   }
   const tool = oneLine(e.tool)
   run.calls.set(tool, (run.calls.get(tool) ?? 0) + 1)
@@ -102,12 +106,16 @@ export function record(ledger: Ledger, asked: ToolCallInput, r: ToolCallResult) 
   if ((outcome === 'ok' || outcome === 'withheld') && typeof path === 'string') run.edited.add(oneLine(path))
 }
 
-// `texts` are the last SHOWN_COMMANDS commands, masked and cut; undefined when they could not be masked.
-export function receipt(run: Run | undefined, { isRepeat, texts }: { isRepeat: boolean; texts: string[] | undefined }) {
+const shownCommands = (run: Run) => run.commands.slice(-SHOWN_COMMANDS)
+const shownFiles = (run: Run) => [...run.edited].slice(0, SHOWN_FILES)
+
+// `masked` gives the masked form of each text that the agent chose. One that is not in it stays hidden.
+export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: boolean; masked: Map<string, string> }) {
   if (!run && !isRepeat) return 'agent-receipt: no record of this agent. The mod did not see it start, so it may have made tool calls.'
   if (!run || (!run.commands.length && !run.calls.size)) return `agent-receipt: Claude Code recorded no tool calls for this agent ${isRepeat ? 'since its last report' : 'in this run'}.`
   const scope = !run.isWhole ? ' (the mod did not see it start, so earlier calls may be missing)' : isRepeat ? ' (since its last report)' : ''
   const lines = [`agent-receipt: recorded by Claude Code while this agent's tools ran${scope}; the agent did not write this part.`]
+  const show = (text: string) => masked.get(text) ?? HIDDEN
 
   if (run.commands.length) {
     const count = (outcome: Outcome) => run.commands.filter(c => c.outcome === outcome).length
@@ -121,25 +129,28 @@ export function receipt(run: Run | undefined, { isRepeat, texts }: { isRepeat: b
       answered && `${answered} answered by another mod (may not have run)`,
     ].filter(Boolean)
     lines.push(`Commands: ${counts.join(', ')}`)
-    if (!texts) lines.push('Command texts are hidden: they could not be masked.')
-    const shown = run.commands.slice(-SHOWN_COMMANDS)
+    const shown = shownCommands(run)
     if (shown.length < run.commands.length) lines.push(`- and ${run.commands.length - shown.length} earlier`)
-    for (const [i, c] of shown.entries()) lines.push(`- ${LABELS[c.outcome]}: ${texts?.[i] ?? '(command hidden)'}${c.more ? ` (+${c.more} line${c.more === 1 ? '' : 's'})` : ''}`)
+    for (const c of shown) {
+      const text = cut((show(c.text).split('\n')[0] ?? '').trimEnd()) || '(no command)'
+      lines.push(`- ${LABELS[c.outcome]}: ${text}${c.more ? ` (+${c.more} line${c.more === 1 ? '' : 's'})` : ''}`)
+    }
   }
 
   if (run.edited.size) {
-    const files = [...run.edited]
-    const more = files.length - SHOWN_FILES
-    lines.push(`Edited: ${files.slice(0, SHOWN_FILES).join(', ')}${more > 0 ? `, and ${more} more` : ''}`)
+    const more = run.edited.size - SHOWN_FILES
+    lines.push(`Edited: ${shownFiles(run).map(show).join(', ')}${more > 0 ? `, and ${more} more` : ''}`)
   }
 
   if (run.calls.size) {
     const byCount = [...run.calls].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1))
-    lines.push(`Other calls: ${byCount.map(([tool, n]) => `${tool} ${n}`).join(', ')}`)
+    lines.push(`Other calls: ${byCount.map(([tool, n]) => `${show(tool)} ${n}`).join(', ')}`)
   }
   // A mod's own tool is answered by that mod, so 'answered' is no news here.
   const bad = (['failed', 'withheld', 'refused'] as const).flatMap(o => (run.outcomes.has(o) ? [`${LABELS[o]}: ${run.outcomes.get(o)}`] : []))
   if (bad.length) lines.push(`Other calls ${bad.join(', ')}`)
+  // Their receipts went to this agent alone.
+  if (run.calls.has('Agent')) lines.push('The calls of the agents that it started are not in this receipt.')
 
   return lines.join('\n')
 }
@@ -154,13 +165,12 @@ export async function report(ledger: Ledger, $: EngineInterface, e: AgentReportI
   ledger.runs.delete(e.agentId)
   ledger.reported.add(e.agentId)
 
-  // A command can hold a credential, and half of one no longer looks like one: each is masked before it is cut.
-  // The receipt is then masked as a whole, and without the commands if any of that fails.
-  const shown = run?.commands.slice(-SHOWN_COMMANDS) ?? []
-  const texts = await Promise.all(shown.map(async c => cut(await $.session.redact(c.text)))).catch(() => undefined)
-  const masked = (texts: string[] | undefined) => $.session.redact(receipt(run, { isRepeat, texts }))
-  const text = await masked(texts).catch(() => masked(undefined)).catch(() => undefined)
-  if (text === undefined) return r
+  // Half of a credential no longer looks like one, so each text is masked before it is cut.
+  // Each is masked on its own: a rule that spans lines would take the rows between two texts with it.
+  const masked = new Map<string, string>()
+  const texts = run ? [...shownCommands(run).map(c => c.text), ...shownFiles(run), ...run.calls.keys()] : []
+  await Promise.allSettled(texts.map(async text => masked.set(text, await $.session.redact(text))))
+  const text = receipt(run, { isRepeat, masked })
   return { ...r, text: r.text ? `${r.text}\n\n${text}` : text }
 }
 

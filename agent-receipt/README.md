@@ -35,13 +35,14 @@ The receipt is part of the report, so you see it too, wherever the Agent result 
 - The receipt covers the calls since the agent's last report. When the same agent reports again, for example after you resume it, the header says "since its last report".
 - An agent that made no calls gets one line that says so, for every end: finished, failed or stopped.
 - An agent that was already running when the mod was loaded gets a receipt that says earlier calls may be missing.
-- Credentials are masked by the rules Claude Code uses for its own logs, before a command is cut. If the receipt cannot be masked, the command texts are left out and the counts and outcomes stay. If that fails too, the report goes out without a receipt.
+- Credentials are masked by the rules Claude Code uses for its own logs. Each command, path and tool name is masked on its own, before it is cut. One that cannot be masked shows as `(hidden: could not be masked)`. The counts and the marks stay.
 
 ## Limits
 
 - `ok` means Claude Code saw no error from the call. It does not say what the command printed or whether it did what the report claims.
 - Only subagents are recorded. Calls on the main thread are not.
-- Only the first line of a command shows. A script that runs other programs counts as one command.
+- When a subagent starts an agent of its own, that agent's receipt goes to the subagent alone. Its calls are not in the receipt you see. A line at the end says so when the receipt counts an `Agent` call.
+- Only the first line of a command shows, and `(no command)` when the call had none. A script that runs other programs counts as one command.
 - Commands show in the order they finished. Commands the agent ran at the same time can finish in another order than they started.
 - A call that another mod refuses or answers may be missing, depending on which mod runs first.
 - A report that another mod takes gets no receipt. Its calls go into the agent's next receipt.
