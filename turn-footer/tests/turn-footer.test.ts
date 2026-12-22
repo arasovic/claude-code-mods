@@ -23,8 +23,8 @@ test('the summary line is indented by padding, which every surface draws two cel
   const stats = { tools: 1, failed: 0, requests: 2, agents: [], input: 10_000, cached: 9_000, output: 500 }
   // Beneath the plugin the test stands for the engine's own line.
   on('ui.render', { component: 'TurnDuration' }, () => ({ type: 'Text', children: ['Baked for 4s'] }))
-  on('state.get', { plugin: 'turn-footer', key: 'done' }, async () => ({ value: { value: [{ durationMs: 4_000, stats }], version: 1 } }))
-  const ui = await $.ui.mount({ plugin: 'turn-footer', surface: 'desktop', component: 'TurnDuration', props: { word: 'Baked', durationMs: 4_000 } })
+  on('state.get', { plugin: 'turn-footer', key: 'lines' }, async () => ({ value: { value: [{ row: 'r1', stats }], version: 1 } }))
+  const ui = await $.ui.mount({ plugin: 'turn-footer', surface: 'desktop', component: 'TurnDuration', requestId: 'r1', props: { word: 'Baked', durationMs: 4_000 } })
   const texts = (await ui.findAll({ type: 'Text' })).map(r => r.text)
   const pad = (await ui.findAll({ type: 'Box' })).find(b => b.props.paddingLeft === 2)
   await ui.unmount()
@@ -38,11 +38,11 @@ const TYPICAL: Stats = { ...NONE, tools: 12, requests: 5, input: 82_400, cached:
 const BUSY: Stats = { tools: 3, failed: 1, requests: 2, agents: ['a1'], input: 10_000, cached: 1_000, output: 500 }
 const FULL: Stats = { tools: 12, failed: 2, requests: 5, agents: ['a1', 'a2'], input: 82_400, cached: 79_100, output: 4_000 }
 
-// The plugin's stored stats: the running turn's, and the turns that finished, oldest first.
+// The plugin's stored stats: the running turn's, and those of the turn that finished last.
 const shelf = (on: On) => {
-  const held = { live: NONE, done: [] as Stats[] }
+  const held = { live: NONE, last: NONE }
   on('state.get', { plugin: 'turn-footer', key: 'live' }, async () => ({ value: { value: held.live, version: 1 } }))
-  on('state.get', { plugin: 'turn-footer', key: 'done' }, async () => ({ value: { value: held.done.map((stats, i) => ({ durationMs: 1_000 * (i + 1), stats })), version: 1 } }))
+  on('state.get', { plugin: 'turn-footer', key: 'last' }, async () => ({ value: { value: held.last, version: 1 } }))
   return held
 }
 
@@ -56,10 +56,10 @@ const draw = async ($: Engine, surface: 'terminal' | 'desktop', maxColumns: numb
   return { kept, parts, texts: parts.map(t => t.text), rows }
 }
 
-test('the desktop draws the latest finished turn beside the message box, in the tones of the summary line', async ($, on) => {
+test('the desktop draws the last finished turn beside the message box, in the tones of the summary line', async ($, on) => {
   // Every part, as small as it gets, so all six fit the cell's three rows.
   const small: Stats = { tools: 1, failed: 1, requests: 1, agents: ['a1'], input: 1_000, cached: 50, output: 20 }
-  shelf(on).done = [TYPICAL, small]
+  shelf(on).last = small
   const cell = await draw($, 'desktop', 40)
   expect(cell.kept).toBe(false)
   expect(cell.texts).toEqual(['1 tool', '1 failed', '1 agent', '1 request', '1.0k in  20 out', 'cache 5%'])
@@ -71,7 +71,7 @@ test('the desktop draws the latest finished turn beside the message box, in the 
 
 test('while a turn runs the cell shows its live stats, not the last finished turn', async ($, on) => {
   const held = shelf(on)
-  held.done = [TYPICAL]
+  held.last = TYPICAL
   held.live = BUSY
   const running = (await draw($, 'desktop', 40, true)).texts
   expect(running).toContain('1 failed')
@@ -87,7 +87,7 @@ test('the cell stays out until a turn has stats', async ($, on) => {
 
 test('the terminal keeps its summary line and passes the site', async ($, on) => {
   const held = shelf(on)
-  held.done = [TYPICAL]
+  held.last = TYPICAL
   held.live = BUSY
   for (const isWorking of [false, true]) {
     const cell = await draw($, 'terminal', 40, isWorking)
@@ -97,7 +97,7 @@ test('the terminal keeps its summary line and passes the site', async ($, on) =>
 })
 
 test('a narrow cell drops the lowest parts first and passes when nothing fits', async ($, on) => {
-  shelf(on).done = [FULL]
+  shelf(on).last = FULL
   // At the cap the six parts need four rows: the agents go first, then the requests.
   expect((await draw($, 'desktop', 40)).texts).toEqual(['12 tools', '2 failed', '82.4k in  4.0k out', 'cache 96%'])
   // Five parts fit this width but need five rows: the agents go first, then the requests.
@@ -113,9 +113,9 @@ test('a narrow cell drops the lowest parts first and passes when nothing fits', 
 
 test('the cell takes the same width for a short summary and a long one', async ($, on) => {
   const held = shelf(on)
-  held.done = [{ ...NONE, tools: 1 }]
+  held.last = { ...NONE, tools: 1 }
   const short = await draw($, 'desktop', 60)
-  held.done = [BUSY]
+  held.last = BUSY
   const long = await draw($, 'desktop', 60)
   expect(short.rows).toEqual([26])
   expect(long.rows).toEqual([26, 26, 26])
@@ -128,6 +128,7 @@ const session = ($: Engine, on: On) => {
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('agent.spawn', (_$, e) => ({ model: 'm', agentId: e.prompt }))
   on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('ui.render', { component: 'TurnDuration' }, () => ({ type: 'Text', children: ['the engine line'] }))
   on('tool.call', () => ({ result: 'ran' }) as never)
   on('clock.now', () => ({ value: 0 }))
   on('turn.step', async function* (_$, e) {
@@ -143,8 +144,155 @@ const session = ($: Engine, on: On) => {
       for (let i = 0; i < times; i++) await $.tool.call({ tool: 'Read', file_path: '/x', agentId } as never)
     },
     end: (turnId: string, agentId?: string) => $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId, agentId, reason: 'answer' }),
+    // The row of the line that closes a turn, or of another notice.
+    append: (uuid: string, agentId?: string, name = 'turn_duration') =>
+      $.session.append({ message: { type: 'system', name, content: [] }, door: 'notice', origin: { kind: 'engine' }, uuid, agentId }),
+    // The summary under the line of a row, whatever time that line shows.
+    under: async (row: string, durationMs = 1_000) => {
+      const ui = await $.ui.mount({ plugin: 'turn-footer', surface: 'terminal', component: 'TurnDuration', requestId: row, props: { word: 'Baked', durationMs } })
+      const box = (await ui.findAll({ type: 'Box' })).find(b => b.props.paddingLeft === 2)
+      await ui.unmount()
+      return box?.text
+    },
   }
 }
+
+test('a turn that a background agent\'s report opens has its own summary, though its line shows a longer time', async ($, on) => {
+  const { begin, request, read, end, append, under } = session($, on)
+  await begin('t1')
+  await read(1)
+  await request()
+  await begin('s1', 'a1')
+  await end('t1')
+  await append('r1')
+  await request('a1')
+  await end('s1', 'a1')
+
+  await begin('t2')
+  await request()
+  await request()
+  await end('t2')
+  await append('r2')
+  // Claude Code counts this line from the prompt that started the agent.
+  expect(await under('r2', 21_155)).toBe('2 requests  ·  220 in  10 out  ·  cache 91%')
+  expect(await under('r1')).toBe('1 tool  ·  1 request  ·  110 in  5 out  ·  cache 91%')
+})
+
+test('turns of the same length keep their own summaries, whichever comes first, the row or the end of the turn', async ($, on) => {
+  const { begin, read, end, append, under } = session($, on)
+  await begin('t1')
+  await read(1)
+  await end('t1')
+  await append('r1')
+  await begin('t2')
+  await read(2)
+  await append('r2')
+  await end('t2')
+  expect(await under('r1')).toBe('1 tool')
+  expect(await under('r2')).toBe('2 tools')
+})
+
+test('a line of an agent, of an earlier session or of another notice has no summary', async ($, on) => {
+  const { begin, read, end, append, under } = session($, on)
+  await begin('t1')
+  await read(1)
+  await append('agent', 'a1')
+  await append('other', undefined, 'local_command')
+  await end('t1')
+  await append('r1')
+  expect(await under('r1')).toBe('1 tool')
+  for (const row of ['agent', 'other', 'earlier']) expect(await under(row)).toBeUndefined()
+})
+
+test('an agent that starts between the end of a turn and its line leaves the summary alone', async ($, on) => {
+  const { begin, request, read, end, append, under } = session($, on)
+  await begin('t1')
+  await read(1)
+  await end('t1')
+  await begin('s1', 'a1')
+  await request('a1')
+  await append('r1')
+  expect(await under('r1')).toBe('1 tool')
+})
+
+test('a line that comes while the mod handles the end of the turn has that turn\'s summary', async ($, on) => {
+  const { begin, read, end, append, under } = session($, on)
+  let during: (() => Promise<unknown>) | undefined
+  const once = async () => {
+    const act = during
+    during = undefined
+    await act?.()
+  }
+  on('state.set', { plugin: 'turn-footer', key: 'opener' }, async (_$, e, next) => {
+    const result = await next(e)
+    await once()
+    return result
+  })
+  await begin('t1')
+  await read(1)
+  await end('t1')
+  await append('r1')
+  await begin('t2')
+  await read(2)
+  during = () => append('r2')
+  await end('t2')
+  expect(during).toBeUndefined()
+  expect(await under('r2')).toBe('2 tools')
+})
+
+test('a turn that ends while the mod handles its line keeps its summary, also when an agent starts at once', async ($, on) => {
+  const { begin, read, end, append, under } = session($, on)
+  let during: (() => Promise<unknown>) | undefined
+  on('state.get', { plugin: 'turn-footer', key: 'live' }, async (_$, e, next) => {
+    const act = during
+    during = undefined
+    await act?.()
+    return next(e)
+  })
+  await begin('t1')
+  await read(1)
+  during = async () => {
+    await end('t1')
+    await begin('s1', 'a1')
+  }
+  await append('r1')
+  expect(during).toBeUndefined()
+  expect(await under('r1')).toBe('1 tool')
+})
+
+test('a main turn that starts while a forked skill starts or ends keeps its own counts', async ($, on) => {
+  const { begin, request, read, end, append, under } = session($, on)
+  let during: (() => Promise<unknown>) | undefined
+  // The main turn starts right after the mod has read who holds the running turn.
+  on('state.get', { plugin: 'turn-footer', key: 'opener' }, async (_$, e, next) => {
+    const result = await next(e)
+    const act = during
+    during = undefined
+    await act?.()
+    return result
+  })
+  await begin('t1')
+  await read(3)
+  await end('t1')
+  await append('r1')
+
+  await begin('f1', 'f1')
+  during = () => begin('t2')
+  await end('f1', 'f1')
+  // A request, for a tool call of the main thread takes the place back.
+  await request()
+  await append('r2')
+  await end('t2')
+  expect(await under('r2')).toBe('1 request  ·  110 in  5 out  ·  cache 91%')
+
+  during = () => begin('t3')
+  await begin('f2', 'f2')
+  await request()
+  await request()
+  await append('r3')
+  await end('t3')
+  expect(await under('r3')).toBe('2 requests  ·  220 in  10 out  ·  cache 91%')
+})
 
 test('a subagent that starts inside a turn adds to its counts', async ($, on) => {
   const { begin, request, read, end } = session($, on)

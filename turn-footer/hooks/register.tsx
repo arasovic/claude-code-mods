@@ -6,7 +6,8 @@ import type { FooterRunning, FooterStats } from '../types'
 const EMPTY: FooterStats = { tools: 0, failed: 0, requests: 0, agents: [], input: 0, cached: 0, output: 0 }
 
 const live = atom({ plugin: 'turn-footer', key: 'live' } as const, EMPTY)
-const done = atom({ plugin: 'turn-footer', key: 'done' } as const, [] as { durationMs: number; stats: FooterStats }[])
+const last = atom({ plugin: 'turn-footer', key: 'last' } as const, EMPTY)
+const lines = atom({ plugin: 'turn-footer', key: 'lines' } as const, [] as { row: string; stats: FooterStats }[])
 const running = atom({ plugin: 'turn-footer', key: 'running' } as const, [] as FooterRunning[])
 // Who opened the turn that runs: the main thread, an agent by its id, or nobody ('') between two turns.
 // In the state, so a reload keeps it. A /clear empties it.
@@ -93,10 +94,10 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     // A subagent's run is a turn of its own, inside the main turn that these counts are for. A forked skill that the person types
-    // has no main turn, so its agent opens the counts.
-    if (e.agentId === undefined || !(await read($, opener))) {
+    // has no main turn, so its agent opens the counts. One step takes the place, so a skill that starts with a main turn leaves it.
+    const self = e.agentId ?? 'main'
+    if ((await update($, opener, who => (self === 'main' || !who ? self : who))) === self) {
       turn++
-      await update($, opener, () => e.agentId ?? 'main')
       await update($, live, () => EMPTY)
     }
     if (e.agentId !== undefined) startedIn.set(e.agentId, turn)
@@ -154,19 +155,35 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if ((e.agentId ?? 'main') === (await read($, opener))) await update($, opener, () => '')
     // A subagent's run is a turn of its own; its steps already counted toward the main turn.
     if (e.agentId === undefined) {
       const stats = await read($, live)
-      // The footer line carries no turn id, only the duration this event reports, so that is the join key.
-      await update($, done, list => [...list, { durationMs: e.durationMs, stats }].slice(-100))
+      await update($, last, () => stats)
+    }
+    // After the counts are kept: from here on, an agent that starts empties the live ones. A main turn can start while a forked
+    // skill's end is handled here, and keeps its place.
+    const self = e.agentId ?? 'main'
+    await update($, opener, who => (who === self ? '' : who))
+    return next(e)
+  })
+
+  // Claude Code adds the line that closes a turn as a row of the conversation, and draws it under that row's id. The line's time
+  // is no key: after a background agent's report it counts from the prompt that started the agent, not from the turn's own start.
+  // This comes together with the turn's turn.complete, before or after it. The next main turn waits for both, but an agent can start
+  // between them and empty the live counts. So those stand only while the main turn is open, and the kept ones after that.
+  on('session.append', { door: 'notice' }, async ($, e, next) => {
+    if (e.message.name === 'turn_duration' && e.agentId === undefined) {
+      // In this order: counts read before a turn that is still open cannot have been emptied.
+      const counts = await read($, live)
+      const stats = (await read($, opener)) === 'main' ? counts : await read($, last)
+      await update($, lines, list => [...list, { row: e.uuid, stats }].slice(-100))
     }
     return next(e)
   })
 
   on('ui.render', { component: 'TurnDuration' }, async ($, e, next) => {
     const drawn = await next(e)
-    const found = (await read($, done)).findLast(d => d.durationMs === e.props.durationMs)
+    const found = (await read($, lines)).find(l => l.row === e.requestId)
     if (!found) return drawn
     const { Box, Text } = $.ui.resolve(e)
     // The engine's line fills the row, so the summary goes on its own line under it, indented past the glyph.
@@ -193,9 +210,9 @@ export const register: Register = on => {
   // The desktop never raises TurnDuration, so there the summary is a cell beside the message box. The terminal keeps its line.
   on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
     if (e.surface !== 'desktop') return next(e)
-    const stats = e.props.isWorking ? await read($, live) : (await read($, done)).at(-1)?.stats
+    const stats = e.props.isWorking ? await read($, live) : await read($, last)
     const width = Math.min(e.props.maxColumns, CELL_COLUMNS)
-    const rows = stats ? pack(summary(stats), width) : []
+    const rows = pack(summary(stats), width)
     if (!rows.length) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     // Every row is as wide as the cell, so a short summary and a long one take the same room.
