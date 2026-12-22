@@ -1,7 +1,7 @@
 {
   "name": "clash-alert",
-  "version": "0.1.0",
-  "description": "Warns the model, and shows a toast, when it is about to edit a file that another Claude Code session on this machine edited in the last 60 minutes",
+  "version": "0.1.1",
+  "description": "Warns the model, and shows a toast, when it edits a file that another Claude Code session on this machine edited in the last 60 minutes",
   "author": { "name": "Mehmet Aras", "url": "https://github.com/arasovic" },
   "repository": "https://github.com/arasovic/claude-code-mods",
   "license": "MIT"

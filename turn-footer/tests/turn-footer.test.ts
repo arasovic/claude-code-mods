@@ -122,3 +122,168 @@ test('the cell takes the same width for a short summary and a long one', async (
   // A cell with less room than the cap takes all of it, whatever the summary.
   expect((await draw($, 'desktop', 20)).rows).toEqual([20, 20, 20])
 })
+// The counting hooks themselves, with a turn beneath them that stands for Claude Code. Every request costs the same.
+const session = ($: Engine, on: On) => {
+  const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 0, model: 'm' }
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('agent.spawn', (_$, e) => ({ model: 'm', agentId: e.prompt }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('tool.call', () => ({ result: 'ran' }) as never)
+  on('clock.now', () => ({ value: 0 }))
+  on('turn.step', async function* (_$, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage }
+  })
+  return {
+    begin: (turnId: string, agentId?: string) => $.turn.start({ text: 'go', turnId, agentId }),
+    request: async (agentId?: string) => {
+      const step = $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1, agentId })
+      while (!(await step.next()).done);
+    },
+    read: async (times: number, agentId?: string) => {
+      for (let i = 0; i < times; i++) await $.tool.call({ tool: 'Read', file_path: '/x', agentId } as never)
+    },
+    end: (turnId: string, agentId?: string) => $.turn.complete({ answer: 'done', durationMs: 1_000, isAborted: false, turnId, agentId, reason: 'answer' }),
+  }
+}
+
+test('a subagent that starts inside a turn adds to its counts', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  await begin('t1')
+  await request()
+  await read(3)
+  await begin('s1', 'a1')
+  await request('a1')
+  await read(1, 'a1')
+  await end('s1', 'a1')
+  const all = ['4 tools', '1 agent', '2 requests', '220 in  10 out', 'cache 91%']
+  expect((await draw($, 'desktop', 40, true)).texts).toEqual(all)
+  await end('t1')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(all)
+
+  // The next turn starts from nothing.
+  await begin('t2')
+  await request()
+  await end('t2')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 request', '110 in  5 out', 'cache 91%'])
+})
+
+test('a background agent that runs on into the next turn is not counted there', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  await begin('t1')
+  await request()
+  await begin('s1', 'a1')
+  await request('a1')
+  await end('t1')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 agent', '2 requests', '220 in  10 out', 'cache 91%'])
+
+  await begin('t2')
+  await request()
+  await read(5, 'a1')
+  await request('a1')
+  await end('t2')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 request', '110 in  5 out', 'cache 91%'])
+
+  // Resumed in a later turn, it is work of that turn.
+  await begin('t3')
+  await begin('s2', 'a1')
+  await read(2, 'a1')
+  await end('t3')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['2 tools'])
+})
+
+test('an agent started by a background agent of an earlier turn is not counted in the running one', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  // The spawn answers with the child's id, which is the prompt here. On the host that comes while the hooks on the child's turn.start still run.
+  const answer = (id: string, parentAgentId?: string) => $.agent.spawn({ prompt: id, parentAgentId } as never)
+  const spawn = async (id: string, parentAgentId?: string) => void (await begin(id, id), await answer(id, parentAgentId))
+  await begin('t1')
+  await spawn('a1')
+  await request('a1')
+  await end('t1')
+
+  await begin('t2')
+  await request()
+  await spawn('a2', 'a1')
+  await answer('a3', 'a2')
+  await begin('a3', 'a3')
+  for (const id of ['a2', 'a3']) {
+    await read(3, id)
+    await request(id)
+  }
+  expect((await draw($, 'desktop', 40, true)).texts).toEqual(['1 request', '110 in  5 out', 'cache 91%'])
+  // One that the running turn starts still counts there, with its own child.
+  await spawn('b1')
+  await spawn('b2', 'b1')
+  await read(1, 'b2')
+  await end('t2')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 tool', '1 request', '110 in  5 out', 'cache 91%'])
+
+  // Resumed by the main thread, it is work of that turn.
+  await begin('t3')
+  await spawn('a2')
+  await read(2, 'a2')
+  await end('t3')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['2 tools'])
+})
+
+test('with no main turn yet, as after a /clear, each typed forked skill counts from zero', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  for (const fork of ['f1', 'f2']) {
+    await begin(fork, fork)
+    await request(fork)
+    await read(2, fork)
+    expect((await draw($, 'desktop', 40, true)).texts).toEqual(['2 tools', '1 agent', '1 request', '110 in  5 out', 'cache 91%'])
+    await end(fork, fork)
+  }
+})
+
+test('an agent whose start the mod did not hear counts only in the turn it is first heard in', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  // The mod was loaded again while the agent ran.
+  await begin('t1')
+  await request('a1')
+  await end('t1')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 agent', '1 request', '110 in  5 out', 'cache 91%'])
+
+  await begin('t2')
+  await request()
+  await read(5, 'a1')
+  await request('a1')
+  await end('t2')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['1 request', '110 in  5 out', 'cache 91%'])
+})
+
+test('a forked skill that the person types counts from zero, with the agents it starts', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  await begin('t1')
+  await read(3)
+  await end('t1')
+  for (const fork of ['f1', 'f2']) {
+    await begin(fork, fork)
+    await request(fork)
+    await begin(`${fork}-s`, `${fork}-a`)
+    await read(2, `${fork}-a`)
+    await end(`${fork}-s`, `${fork}-a`)
+    await read(1, fork)
+    expect((await draw($, 'desktop', 40, true)).texts).toEqual(['3 tools', '1 agent', '1 request', '110 in  5 out', 'cache 91%'])
+    await end(fork, fork)
+  }
+  // Its end is no finished turn.
+  expect((await draw($, 'desktop', 40)).texts).toEqual(['3 tools'])
+})
+
+test('an agent that starts and ends inside a turn neither resets nor finishes it, also right after a reload', async ($, on) => {
+  const { begin, request, read, end } = session($, on)
+  // No turn.start of the running main turn: the mod was loaded inside it.
+  await read(3)
+  await begin('s1', 'a1')
+  await request('a1')
+  await end('s1', 'a1')
+  await begin('s2', 'a2')
+  await request('a2')
+  const all = ['3 tools', '2 agents', '2 requests', '220 in  10 out', 'cache 91%']
+  expect((await draw($, 'desktop', 40, true)).texts).toEqual(all)
+  expect((await draw($, 'desktop', 40)).kept).toBe(true)
+  await end('t1')
+  expect((await draw($, 'desktop', 40)).texts).toEqual(all)
+})

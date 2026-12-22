@@ -7,6 +7,7 @@ declare module 'claude-code' {
       live: FooterStats
       done: { durationMs: number; stats: FooterStats }[]
       running: FooterRunning[]
+      opener: string
     }
   }
 }

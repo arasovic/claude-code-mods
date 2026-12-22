@@ -5,6 +5,14 @@ import type { Diagram } from '../types'
 
 const PANE = 'show-me'
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+// A diagram can name a URL, in an image node for one, and the browser would fetch it. With the rule it finds no host, localhost and plain IP addresses included.
+// WebRTC sends to an address without that lookup, so a flag of its own stops it. Chrome 159 reads only the first spelling,
+// and puppeteer's own browser (HeadlessChrome 157) only the second.
+const NO_NETWORK = [
+  '--host-resolver-rules=MAP * ~NOTFOUND',
+  '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+]
 const ASK = 'Answer with one or more mermaid diagrams in ```mermaid fences (prefer flowchart LR), each followed by a short explanation.'
 
 const diagrams = atom({ plugin: 'show-me', key: 'diagrams' } as const, [] as Diagram[])
@@ -74,9 +82,9 @@ const render = async ($: EngineInterface, sources: string[], turnId: string) => 
   await $.fs.write(`${dir}/in.md`, sources.map(s => '```mermaid\n' + s + '\n```').join('\n\n'))
   // Use the installed Chrome when there is one, so mmdc needs no browser download of its own.
   const hasChrome = await $.fs.exists(CHROME)
-  if (hasChrome) await $.fs.write(`${dir}/puppeteer.json`, JSON.stringify({ executablePath: CHROME, headless: 'shell' }))
+  await $.fs.write(`${dir}/puppeteer.json`, JSON.stringify({ ...(hasChrome && { executablePath: CHROME }), headless: 'shell', args: NO_NETWORK }))
   const run = await $.process
-    .run(['mmdc', ...(hasChrome ? ['-p', `${dir}/puppeteer.json`] : []), '-i', `${dir}/in.md`, '-o', `${dir}/out.md`, '-e', 'png', '-t', 'dark', '-b', 'transparent', '-s', '2'], { timeoutMs: 120_000 })
+    .run(['mmdc', '-p', `${dir}/puppeteer.json`, '-i', `${dir}/in.md`, '-o', `${dir}/out.md`, '-e', 'png', '-t', 'dark', '-b', 'transparent', '-s', '2'], { timeoutMs: 120_000 })
     .catch(async (err: unknown) => {
       // A rejection means mmdc could not start or ran past the timeout; only a missing mmdc gets the install hint.
       const found = await $.process.run(['sh', '-c', 'command -v mmdc']).then(r => r.exitCode === 0, () => true)

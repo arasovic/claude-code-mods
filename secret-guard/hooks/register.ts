@@ -1,6 +1,8 @@
-import type { EngineInterface, FsEntry, Register, SessionAppendDoor } from 'claude-code'
+import type { EngineInterface, FsEntry, FsStat, Register, SessionAppendDoor } from 'claude-code'
 import { ENV_CHECK_TOOL, ENV_PATHS, envCheck, envCheckSpec } from './env-check'
-import { loadProjectRules, PROJECT_FILE, type PathRule, type ProjectRules } from './project-rules'
+import {
+  loadProjectRules, matchBudget, pathKey, PROJECT_FILE, TOO_MUCH_MATCHING, type Budget, type PathRule, type ProjectRules,
+} from './project-rules'
 import {
   braceWords, commandSegments, globPart, isGlob, jqReadsEnvironment, pathWords, quotedWords, unquotedWords, withoutDataHeredocs,
   withoutHeredocs, withoutJqFilter,
@@ -31,34 +33,65 @@ const SECRET_RULES: readonly [string, RegExp][] = [
   ['jwt',/\bey[A-Za-z0-9_-]{17,}\.ey[A-Za-z0-9_-]{17,}\.[A-Za-z0-9_-]{10,}/g],
 ]
 
+// What a listing puts before a line it shows: grep and rg (`a.txt:1:`, `a.txt:`, `HEAD:a.txt:1:`, `a.txt-3-` for a context line, a path
+// with a space only beside a line number), diff (`+`, `-`, `> `, `< `) and numbered text (`12<tab>`, bat's `12 ` and `12 │ `).
+// A path here holds no quote, brace or `=`, so code and JSON are not read as one.
+const SHOWN_BY = String.raw`(?<shownBy>(?:(?:[^\s:"'{=]+:){1,4}|[^\s:"'{=][^\n:"'{=]*:\d+:(?:\d+:)?|(?:[^\s:"'{=][^\n:"'{=]{0,200}?-)?\d+-| ?[+-]{1,2}|[<>] |[ \t]*\d+(?:[ \t]| *[│→]))[ \t]*)`
+
+// The rest of a value after its first character. #, $ and < start a comment, a $reference and a <placeholder> only at the front, but
+// a `${…}` part ends the value, and so does a closing tag (`</event>`).
+const REST = String.raw`(?:[^\s"'<$]|<(?!\/)|\$(?![{(]))`
+// A quoted word with a colon after it, on the line below a name, is the next key of a YAML map.
+const KEY_AHEAD = String.raw`["'][^"'\n]*["'][ \t]*:`
+// These names say where a secret is: POSTGRES_PASSWORD_FILE, AWS_SECRET_NAME.
+const NOT_A_PLACE = String.raw`(?!\w*_(?:FILE|PATH|NAME)\b)`
+
 // .env style: UPPER_CASE name, unquoted or quoted value, not a $reference or <placeholder>. A leading quote is a list item
 // (`"POSTGRES_PASSWORD=…",` in docker inspect). AUTH and PASS count only as the last whole word (REDISCLI_AUTH, DB_PASS),
 // so AUTHOR, BYPASS and GOOGLE_OAUTH stay; PWD needs a prefix, so the shell's PWD and OLDPWD stay.
-// Passwords are often short, so they hide from 8 characters and other secrets from 12.
+// Passwords are often short, so they hide from 8 characters and other secrets from 12. An opening tag may come first: the first
+// line a Monitor watch reports reaches the model as `<event>DB_PASSWORD=…`.
+// A dash before the name is a list item, the usual form in a compose file (`- DB_PASSWORD=…`). ENV and ARG are a Dockerfile's.
+// Only a quoted value may stand on a later line, as a formatter writes it.
 const envLine = (name: string, min: number) =>
-  new RegExp(String.raw`^(?<head>\s*["']?(?:export\s+)?(?:${name})\s*=\s*["']?)(?<value>[^\s"'#$<]{${min},})`, 'gm')
-// code, JSON: a quoted literal assigned to a secret-shaped name
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[^\S\r\n]*|${SHOWN_BY})(?<item>-[ \t]+)?["']?(?:(?:export|ENV|ARG)[ \t]+)?${NOT_A_PLACE}(?:${name})[ \t]*=(?:[ \t]*["']?|\s*(?!${KEY_AHEAD})["']))(?<value>[^\s"'#$<]${REST}{${min - 1},})`, 'gm')
+// Kubernetes: `- name: DB_PASSWORD` with its `value:` on the next line. `{{ … }}` is a template's reference.
+const nameAndValue = (name: string, min: number) =>
+  new RegExp(String.raw`(?<head>\bname:[ \t]+["']?${NOT_A_PLACE}(?:${name})["']?[ \t]*\r?\n(?:[ \t]*|${SHOWN_BY})value:[ \t]+["']?)(?<value>[^\s"'#$<{]${REST}{${min - 1},})`, 'g')
+// code, JSON: a quoted literal assigned to a secret-shaped name. A formatter may put the literal on the next line. A `{name}`
+// part means a template. The name is searched from the start of its word only: from every place in it, a long `w-w-w-…` would
+// take quadratic time.
 const quotedLiteral = (name: string, min: number) =>
-  new RegExp(String.raw`(?<head>["']?\b[\w.-]*(?:${name})["']?\s*[:=]\s*(["']))(?<value>[^"'\s$<{]{${min},})(?=\2)`, 'gi')
+  new RegExp(String.raw`(?<head>(?<![\w.-])[\w.-]*(?:${name})["']?\s*[:=](?:[ \t]*|\s*(?!${KEY_AHEAD}))(["']))(?<value>[^"'\s$<{](?:[^"'\s<{]|<(?!\/)|\{(?![^"'\s{}]*\})){${min - 1},})(?=\2)`, 'gi')
 
 // Only the value is hidden; the name stays so the model knows the key exists.
+// The look-ahead finds the word once, so a long `TOKENTOKEN…` is not read again from each of them.
+const KEY_NAMES = String.raw`(?=[A-Z0-9_]*(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL))[A-Z0-9_]+|(?:[A-Z0-9_]*_)?AUTH`
+const LITERAL_KEYS = 'secret|token|(?:api|access|private|secret)[_-]?key'
+const LITERAL_PASSWORDS = 'password|passwd|passphrase'
+const PASSWORD_NAMES = String.raw`(?=[A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE))[A-Z0-9_]+|(?:[A-Z0-9_]*_)?PASS|[A-Z0-9_]*_PWD`
 const ASSIGNMENTS = [
-  envLine(String.raw`[A-Z0-9_]*(?:SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?AUTH`, 12),
-  envLine(String.raw`[A-Z0-9_]*(?:PASSWORD|PASSWD)[A-Z0-9_]*|(?:[A-Z0-9_]*_)?PASS|[A-Z0-9_]*_PWD`, 8),
-  quotedLiteral('secret|token|api_?key|access_?key|private_?key', 12),
-  quotedLiteral('password|passwd', 8),
-  // YAML: an unquoted value that runs to the end of the line. It needs a digit, and code punctuation or a dotted name
-  // (`token: getToken(a),`, `password: config.db.password1`, `token: res.tokens[0]`) means it is code.
-  /^(?<head>[ \t]*(?:-[ \t]+)?[\w.-]*(?:secret|token|password|passwd|api_?key|access_?key|private_?key)[ \t]*:[ \t]+)(?<value>(?=\S*\d)(?![A-Za-z_]\w*(?:\.\w+)+[ \t\r]*$)[^\s(,;{[\]$<#"']{8,})(?=[ \t\r]*$)/gim,
+  envLine(KEY_NAMES, 12),
+  envLine(PASSWORD_NAMES, 8),
+  nameAndValue(KEY_NAMES, 12),
+  nameAndValue(PASSWORD_NAMES, 8),
+  quotedLiteral(LITERAL_KEYS, 12),
+  quotedLiteral(LITERAL_PASSWORDS, 8),
+  // YAML, ini, .npmrc, Java properties: an unquoted value that runs to the end of the line. It needs a digit, and code punctuation
+  // or a dotted name (`token: getToken(a),`, `password: config.db.password1`, `token: res.tokens[0]`) or a type (`token: Uint8Array`)
+  // means it is code.
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[ \t]*|${SHOWN_BY})(?:-[ \t]+)?(?:\/\/\S{1,200}:)?[\w.-]*(?:${LITERAL_KEYS}|${LITERAL_PASSWORDS})[ \t]*(?::[ \t]+|=(?![=>])[ \t]*))(?<value>(?=\S*\d)(?![A-Za-z_]\w*(?:\.\w+)+[ \t\r]*$|(?:(?:big)?u?int|float)\d+(?:clamped)?array\b)[^\s(,;{[\]$<#"'](?:[^\s(,;{[\]<"']|<(?!\/)){7,})(?=(?:<\/[\w-]+>)?[ \t\r]*$)`, 'gim'),
   // the password in a connection URL: redis://:pass@host, postgres://user:pass@host; it runs to the last @
-  /(?<head>\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)(?<value>[^\s/$<{[][^\s/]{7,})(?=@)/gi,
-  // a HAR header or cookie value; it runs before Bearer so the whole value goes
+  /(?<head>(?<![\w+.-])[\w+.-]*:\/\/[^\s:/@]*:)(?<value>[^\s/$<{[][^\s/]{7,})(?=@)/gi,
+  // the password in a connection string: `Server=db;Password=…;`. A digit, and neither a path, a pattern, a dotted name nor a call
+  /(?<head>(?:;[ \t]*(?:password|pwd)=|(?<![\w.$=-])(?:password|pwd)=(?=[^\s;"']{8,200};)))(?<value>(?=[^\s;"']{0,200}\d)(?!\w+(?:\.\w+)+[;"'\s]|[\w.]+\()[^\s;"'#$<{/~.[][^\s;"']{7,})/gi,
+  // a HAR header or cookie value
   /(?<head>"name"\s*:\s*"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)"\s*,\s*"value"\s*:\s*")(?<value>(?:[^"\\]|\\.){8,})(?=")/gi,
   // an Authorization header's credential, quoted or escaped in code and JSON; `Bearer YOUR_TOKEN` has no digit, so it
-  // stays, and "basic" or "bearer" in prose has no header name
-  /(?<head>\bauthorization[\\"'\x60]*\s*[:=]\s*[\\"'\x60]*(?:bearer|basic)\s+)(?<value>(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[A-Za-z])[\w.~+/=-]{20,})/gi,
-  // a credential in a URL query
-  /(?<head>[?&](?:access_token|refresh_token|id_token|token|api_?key|client_secret|sig|signature|x-amz-signature|x-amz-security-token)=)(?<value>(?=[^\s&#"'<>$]*\d)[^\s&#"'<>$]{12,})/gi,
+  // stays, and "basic" or "bearer" in prose has no header name. A folded header goes on in an indented line.
+  /(?<head>\bauthorization[\\"'\x60]*\s*[:=]\s*[\\"'\x60]*(?:bearer|basic)(?:[ \t]+|[ \t]*\r?\n[ \t]+))(?<value>(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[A-Za-z])[\w.~+/=-]{20,})/gi,
+  // a credential in a URL query; the search for a digit is bounded, because `?token=?token=…` starts one at every name
+  /(?<head>[?&](?:access_token|refresh_token|id_token|token|api_?key|client_secret|sig|signature|x-amz-signature|x-amz-security-token)=)(?<value>(?=[^\s&#"'<>$]{0,500}\d)[^\s&#"'<>$]{12,})/gi,
 ]
 
 const tag = (rule: string) => `[secret-guard: ${rule}]`
@@ -66,9 +99,20 @@ const isExample = (match: string) => /example|dummy|placeholder/i.test(match)
 // A file path is where a key lives, not the key (GOOGLE_APPLICATION_CREDENTIALS=/home/me/sa.json).
 const isPath = (value: string) => /^(?:~|\.{1,2})?\/\S*\.\w+$/.test(value)
 const hideable = (value: string) => !isExample(value) && !value.includes('[secret-guard') && !isPath(value)
+// A listing shows source code line by line, and there a spaced `=` mostly sets a constant: `X_TOKEN = C.X_TOKEN`, `= TOKEN_READ |`,
+// `= Set.new([`, `= 0x80,`, `= 'oauth2-token-header'`, a URL. So a value there needs a digit and must not read as a number, a call or
+// joined words. A word is short and holds one run of digits, which a random key rarely keeps to.
+const WORD = String.raw`(?:[a-z]{1,14}(?:\d{1,5}[a-z]{0,14})?|\d{1,5}[a-z]{0,14})`
+const SHOWN_CODE = new RegExp(String.raw`^(?:(?:0x[\da-f]+|\d+)\W*$|https?:|[\w.:%]*[([{]|_*${WORD}(?:[._:-]+${WORD})+\W*$)`, 'i')
+const isShownCode = (head: string, value: string) => /\s=\s*["']?$/.test(head) && (!/\d/.test(value) || SHOWN_CODE.test(value))
+// In a whole file only a dotted name or a call after a spaced `=` is code (`X_TOKEN = C.X_TOKEN`, `= os.environ.get(`), since
+// `DB_PASSWORD = correcthorsebattery` is a password. A call's value ends in punctuation, where the quote or the space cut it.
+const NAME = String.raw`_*[a-z]{1,14}(?:\d{1,5}[a-z]{0,14})?(?:_+${WORD})*`
+const CODE = new RegExp(String.raw`^${NAME}(?:(?:\.${NAME})+[,;)]*|(?:\.${NAME})*[([](?:.*[(),;:[\]])?)$`, 'i')
+const isCode = (head: string, value: string) => /\s=[ \t]*$/.test(head) && CODE.test(value)
 
-export const scrub = (text: string): { text: string; rules: string[] } => {
-  const rules: string[] = []
+// Hides the known key formats.
+const scrubKeys = (text: string, rules: string[]) => {
   let out = text
   for (const [rule, pattern] of SECRET_RULES) {
     out = out.replace(pattern, match => {
@@ -78,32 +122,76 @@ export const scrub = (text: string): { text: string; rules: string[] } => {
       return tag(rule)
     })
   }
-  // A project's own formats come after the built-in ones and carry their own names. The project named each format, so the
-  // example check does not apply.
-  for (const [rule, pattern] of project?.patterns ?? []) {
-    out = out.replace(pattern, () => {
-      rules.push(rule)
-      return tag(rule)
-    })
+  return out
+}
+
+// The end of a private key whose start is not in the text, as in a Read from the middle of the file: from its END line upward, every
+// line that ends in base64, behind what a listing puts before it. Only the last two may be short (a rest and PGP's checksum). One END
+// counts per line, since each looks back to the start of its line.
+const KEY_END = /(-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----)[^\n]*/g
+const KEY_LINE = /^(?:.{0,300}[:-]\d+[:-]|\S{0,300}:|[ \t]*\d+(?:[ \t]| *[│→])|[<>+-])?[ \t"']*([A-Za-z0-9+/=]+)[ \t"',\\nr\r]*$/
+const keyTails = (text: string): Span[] => [...text.matchAll(KEY_END)].flatMap(end => {
+  let start = -1
+  let lineStart = text.lastIndexOf('\n', end.index) + 1
+  for (let count = 0; lineStart > 0; count++) {
+    const from = text.lastIndexOf('\n', lineStart - 2) + 1
+    const run = lineStart - from > 1000 ? undefined : KEY_LINE.exec(text.slice(from, lineStart - 1))?.[1]
+    if (run === undefined || (run.length < 40 && count > 1)) break
+    if (run.length >= 40) start = from + text.slice(from, lineStart - 1).lastIndexOf(run)
+    lineStart = from
   }
-  for (const pattern of ASSIGNMENTS) {
-    out = out.replace(pattern, (match, ...args) => {
-      const { head, value } = args.at(-1) as { head: string; value: string }
-      if (!hideable(value)) return match
-      rules.push('secret-value')
-      return head + tag('secret-value')
-    })
+  return start < 0 ? [] : [span(start, end.index + end[1]!.length - start, 'private-key')]
+})
+
+type Span = { start: number; end: number; rule?: string }
+const span = (start: number, length: number, rule?: string): Span => ({ start, end: start + length, rule })
+
+export const scrub = (text: string): { text: string; rules: string[] } => {
+  const rules: string[] = []
+  const known = scrubKeys(text, rules)
+  // The assignments and the project's own formats read the same text, and what either finds is hidden. If one ran on the
+  // other's output, a project format could take the `DB_` off `DB_PASSWORD=…` and leave the password. The project named each
+  // format, so the example check does not apply to it. A tag already in the text is a span without a rule, so it stays whole.
+  const spans = [...known.matchAll(/\[secret-guard: [a-z0-9-]+\]/g)].map(match => span(match.index, match[0].length))
+  const tags = spans.length
+  spans.push(...keyTails(known))
+  for (const pattern of ASSIGNMENTS) for (const match of known.matchAll(pattern)) {
+    const { head = '', value = '', shownBy, item } = match.groups ?? {}
+    // A dash can also be a diff's removed line.
+    if (hideable(value) && !isCode(head, value) && !((shownBy || item) && isShownCode(head, value))) spans.push(span(match.index + head.length, value.length, 'secret-value'))
   }
-  return { text: out, rules }
+  for (const [rule, pattern] of project?.patterns ?? [])
+    for (const match of known.matchAll(pattern)) spans.push(span(match.index, match[0].length, rule))
+  if (spans.length === tags) return { text: known, rules }
+
+  // Overlapping spans become one tag, named after the project's format when it has a part in it.
+  const merged: Span[] = []
+  for (const next of spans.sort((a, b) => a.start - b.start)) {
+    const last = merged.at(-1)
+    if (!last || next.start >= last.end) merged.push(next)
+    else {
+      last.end = Math.max(last.end, next.end)
+      if (last.rule === undefined || last.rule === 'secret-value') last.rule = next.rule ?? last.rule
+    }
+  }
+  let out = ''
+  let at = 0
+  for (const { start, end, rule } of merged) {
+    if (rule === undefined) continue
+    rules.push(rule)
+    out += known.slice(at, start) + tag(rule)
+    at = end
+  }
+  return { text: out + known.slice(at), rules }
 }
 
 // A string field named like a secret is hidden whole. Paging cursors are named like tokens but are not secrets, and neither is
 // fetch's `credentials: 'same-origin'` (its other modes, omit and include, are too short to hide).
-const SECRET_FIELD = /(?:secret|token|password|passwd|api_?key|access_?key|private_?key|credentials?|(?:^|[_-])auth|[_-]pwd)$/i
+const SECRET_FIELD = /(?:secret|token|password|passwd|passphrase|(?:api|access|private|secret)[_-]?key|credentials?|(?:^|[_-])auth|[_-]pwd)$/i
 const CURSOR_FIELD = /(?:page|pagination|next|sync|continuation)_?token$/i
 const secretField = (key: string, value: unknown) =>
   typeof value === 'string' && SECRET_FIELD.test(key) && !CURSOR_FIELD.test(key) && value !== 'same-origin' &&
-  /^[^\s$<{]{8,}$/.test(value) && !/^\d+$/.test(value) && hideable(value)
+  /^[^\s$<{](?:[^\s{]|\{(?![^\s{}]*\})){7,}$/.test(value) && !/^\d+$/.test(value) && hideable(value)
 
 // Rewrites every string inside a value, keeping its shape.
 export const scrubDeep = <T>(value: T, found: string[]): T => {
@@ -173,28 +261,31 @@ const BUILT_IN_RULES: ReadonlySet<string> = new Set([...SECRET_RULES.map(([rule]
 let project: ProjectRules | undefined
 let activePaths: readonly PathRule[] = SENSITIVE_PATHS
 let activeSpacedPaths: readonly PathRule[] = SPACED_PATHS
-// The tag of a hidden value. Rule names hold only a-z, 0-9 and a dash.
-const tagPattern = (names: Iterable<string>) => new RegExp(`\\[secret-guard${': '}(${[...names].join('|')})\\]`)
-let emittedTag = tagPattern(BUILT_IN_RULES)
+// The tag of a hidden value, by any rule name: a resumed session can hold tags of a project rule that is gone.
+const EMITTED_TAG = /\[secret-guard: [a-z0-9][a-z0-9-]{0,39}\]/
 
 const useProjectRules = (rules: ProjectRules | undefined) => {
   project = rules
   activePaths = [...SENSITIVE_PATHS, ...(rules?.paths ?? [])]
   activeSpacedPaths = [...SPACED_PATHS, ...(rules?.spacedPaths ?? [])]
-  emittedTag = tagPattern([...BUILT_IN_RULES, ...(rules?.patterns ?? []).map(([name]) => name)])
 }
 
-export const sensitivePath = (path: string, home: string, rules = activePaths): boolean => {
+export const sensitivePath = (path: string, home: string, rules = activePaths, budget = matchBudget()): boolean => {
   // `$APPDATA` and `$LOCALAPPDATA` (Git Bash) and their `%…%` forms (cmd) become Windows paths, so the AppData rules see them.
   const expanded = withHome(path, home)
     .replace(/^(?:\$\{?|%)(local)?appdata(?:\}|%)?(?=[\\/]|$)/i, (_, local) => `C:\\AppData\\${local ? 'Local' : 'Roaming'}`)
   // A backslash separates directories only in a Windows path; elsewhere it is part of a search pattern (`grep '\.env'`).
   const isWindowsPath = /^(?:[a-z]:\\|\\\\)/i.test(expanded)
-  const p = ('/' + (isWindowsPath ? expanded.replace(/\\/g, '/') : expanded)).replace(/\/+/g, '/').toLowerCase()
-  return rules.some(r => r.test(p))
+  const p = pathKey(('/' + (isWindowsPath ? expanded.replace(/\\/g, '/') : expanded)).replace(/\/+/g, '/'))
+  return rules.some(r => r.test(p, budget))
 }
 
-const SECRET_NAME = String.raw`[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)`
+const SECRET_NAME = String.raw`[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)`
+const KNOWN_NAME = String.raw`(?:(?:DB|DATABASE|SMTP|MAIL|ADMIN)_PASS|MYSQL_PWD|REDISCLI_AUTH)\b`
+// Options between a program and its subcommand, each with a value or without one: `kubectl -n prod get secret`. Only options, so that
+// `git commit -m "… credential fill"` runs.
+const OPTIONS = String.raw`(?:\s+-\S*(?:\s+(?:"[^"]*"|'[^']*'|[^\s"'-]\S*))?)*\s+`
+const after = (program: string, subcommand: string) => new RegExp(`^${program}${OPTIONS}(?:${subcommand})`)
 
 const SECRET_COMMANDS: readonly RegExp[] = [
   /^(printenv|compgen -v)\b/, /^(set|export|export -p)$/,
@@ -204,21 +295,22 @@ const SECRET_COMMANDS: readonly RegExp[] = [
   /^ansible-vault (view|decrypt)\b/,
   // pass prints an entry by default; listing, managing and copying to the clipboard do not.
   /^pass(?=\s+\S)(?!\s+(ls|list|find|search|insert|add|rm|remove|delete|mv|rename|cp|copy|git|init|help|version|edit|--help|--version)(\s|$))(?!.*\s(-c\d*|--clip(=\d+)?)(\s|$))/,
-  /^gcloud secrets versions access\b/, /^az keyvault secret (show|download)\b/,
-  /^security (find-generic-password|find-internet-password|dump-keychain)\b/,
+  after('gcloud', String.raw`secrets versions access\b|auth (?:application-default )?print-(?:access|identity)-token\b`), after('az', String.raw`keyvault secret (?:show|download)\b`),
+  after('security', String.raw`(?:find-generic-password|find-internet-password|dump-keychain)\b`),
   /^gh auth (token|status .*(-t|--show-token))\b/,
-  /^aws (configure (get|export-credentials)|sts get-session-token|secretsmanager get-secret-value|ssm get-parameters?\b.*--with-decryption)/,
-  /^gcloud auth (application-default )?print-(access|identity)-token\b/,
+  after('aws', String.raw`configure (?:get|export-credentials)|sts get-session-token|secretsmanager get-secret-value|ssm get-parameters?\b.*--with-decryption`),
   /^az account get-access-token\b/,
-  /^kubectl (config view .*--raw|get secrets?\b)/,
+  after('kubectl', String.raw`config view .*--raw|get secrets?\b`),
   // credential.helper names the helper program, not a secret.
-  /^git (credential fill|config .*--get.*credential(?!\.helper\b))/,
-  /^(vault (read|kv get)|doppler secrets|heroku auth:token)\b/,
+  after('git', String.raw`credential fill|config .*--get.*credential(?!\.helper\b)`),
+  after('vault', String.raw`(?:read|kv get)\b`), after('doppler', String.raw`secrets\b`), /^heroku auth:token\b/,
   // Global options can come before the subcommand (`bw --session x get …`). A session key opens the whole vault, so the
   // commands that print one count too.
   /^bw\b(?=.*\s(get|export|receive|unlock)\b|.*\slist\s+items\b)/,
   /^op\b(?=.*\s(read|inject|signin)\b|.*\sdocument\s+get\b|.*\sitems?\s+get\b.*\s--(reveal|otp|format)\b)/,
   new RegExp(String.raw`^(echo|printf|print)\b.*\$\{?${SECRET_NAME}|<<<\s*["']?\$\{?${SECRET_NAME}`, 'i'),
+  // Names known to hold a secret, since `echo "$TESTS_PASS passed"`, $ORIG_PWD and $USE_AUTH hold none.
+  new RegExp(String.raw`^(echo|printf|print)\b.*\$\{?${KNOWN_NAME}|<<<\s*["']?\$\{?${KNOWN_NAME}`),
 ]
 
 // `env` with no command prints the environment, whatever options or assignments come with it.
@@ -284,18 +376,19 @@ const withoutProse = (segment: string, head: string) =>
   : segment
 
 // The words a segment reads as files. Undefined when its command only names them; an ssh key or a cp or mv target is left out.
-const readWords = (seg: string, head: string, text: string, passesOutput: boolean): string[] | undefined => {
-  const words = pathWords(withoutJqFilter(text))
+const readWords = (seg: string, head: string, text: string, passesOutput: boolean, keepsQuoted = false): string[] | undefined => {
+  const words = pathWords(withoutJqFilter(text), keepsQuoted)
   // The command comes from the head: pathWords splits `ls=1 cat .env` at `=`, so its first word is `ls`.
-  const cmd = head.split(/\s+/)[0] ?? ''
+  // `if`, `while` and `!` can stand before a test (`if [ ! -f .env ]; then`).
+  const cmd = head.replace(/^(?:(?:if|elif|while|until|!)\s+)+(?=(?:test|\[)\s)/, '').split(/\s+/)[0] ?? ''
   if (NON_READING.has(cmd) && !passesOutput && !(cmd === 'ssh-keygen' && /\s-[a-zA-Z]*i/.test(head))) return undefined
-  const keys = sshKeys(words, pathWords(seg).length - pathWords(head).length)
+  const keys = sshKeys(words, pathWords(seg, keepsQuoted).length - pathWords(head, keepsQuoted).length)
   const read = words.filter((_, index) => !keys.has(index))
   // cp and mv read only their sources: a credential file as the target is setup, as the source it could be copied out and read.
   return cmd === 'cp' || cmd === 'mv' ? read.slice(1, -1) : read
 }
 
-export const secretCommand = (command: string, home: string): string | undefined => {
+export const secretCommand = (command: string, home: string, budget = matchBudget()): string | undefined => {
   // A script that prints the whole environment is printenv by another name.
   const runnable = withoutDataHeredocs(command)
   if (/\b(console\.log|print|JSON\.stringify|json\.dumps)\(\s*(process\.env|os\.environ)\s*\)/.test(runnable)) return 'printing the whole environment prints secrets'
@@ -309,29 +402,62 @@ export const secretCommand = (command: string, home: string): string | undefined
     const text = withoutProse(seg, head)
     const sources = readWords(seg, head, text, passesOutput)
     if (!sources) continue
-    const token = sources.find(w => sensitivePath(withoutTrailingPunctuation(w), home))
+    const token = sources.find(w => sensitivePath(withoutTrailingPunctuation(w), home, activePaths, budget))
     if (token) return `${token} is a credential file`
     // A quoted sentence ends like many paths (`-m "~/.ssh/config: add a host"`), so a whole quoted word is held only to
     // the rules for paths with spaces, the ones that need one.
-    const quotedPath = quotedWords(text).find(word => sensitivePath(word, home, activeSpacedPaths))
+    const quotedPath = quotedWords(text).find(word => sensitivePath(word, home, activeSpacedPaths, budget))
     if (quotedPath) return `${quotedPath} is a credential file`
   }
   return undefined
 }
 
-const FILE_TOOLS: Record<string, string> = { Read: 'file_path', Edit: 'file_path', Write: 'file_path', NotebookEdit: 'notebook_path' }
+// The field that names the file, or the list of files, a tool opens or sends.
+const FILE_TOOLS: Record<string, string> = {
+  Read: 'file_path', Edit: 'file_path', Write: 'file_path', NotebookEdit: 'notebook_path', Grep: 'path', LSP: 'filePath',
+  SendUserFile: 'files', SendFile: 'files', Artifact: 'file_path', ArtifactData: 'file_path', Projects: 'local_path',
+}
+// The tools whose `command` a shell runs.
+const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell'])
 const LOCAL_WRITES = new Set(['Write', 'Edit', 'NotebookEdit'])
 
-// A tag in a file write, a shell command (`sed -i`, `>`) or an MCP call can replace the real value. Bash's description is only
+// Every file a call opens or sends. `files` of an Artifact is a list of { path } or a map of published path to a source or { from },
+// and its sources start at `root`. A DesignSync localPath starts at a folder an earlier call named, so its own spelling is all there is.
+const filePaths = (tool: string, args: Record<string, unknown>): string[] => {
+  const entries = (value: unknown) => (value !== null && typeof value === 'object' ? Object.values(value) : []) as (Record<string, unknown> | null)[]
+  const paths: unknown[] = [args[FILE_TOOLS[tool] ?? '']].flat()
+  if (tool === 'Artifact') for (const entry of entries(args.files)) {
+    const source = typeof entry === 'string' ? entry : entry?.from ?? entry?.path
+    if (typeof source === 'string') paths.push(joinPath(typeof args.root === 'string' && args.root ? args.root : '.', source))
+  }
+  if (tool === 'Artifact' || tool === 'ArtifactData') paths.push(...entries(args.writes).map(write => write?.file_path))
+  if (tool === 'DesignSync') paths.push(...entries(args.files).map(file => file?.localPath))
+  return paths.filter(path => typeof path === 'string')
+}
+
+// A tag in a file write, a shell command (`sed -i`, `>`) or an MCP call can replace the real value. A command's description is only
 // shown, and an old_string holding a tag cannot match the file anyway, so checking every other field costs nothing.
 export const writesPlaceholder = (tool: string, args: Record<string, unknown>) =>
-  (LOCAL_WRITES.has(tool) || tool === 'Bash' || tool.startsWith('mcp__')) &&
-  emittedTag.test(JSON.stringify(tool === 'Bash' ? { ...args, description: undefined } : args))
+  (LOCAL_WRITES.has(tool) || SHELL_TOOLS.has(tool) || tool.startsWith('mcp__')) &&
+  EMITTED_TAG.test(JSON.stringify(SHELL_TOOLS.has(tool) ? { ...args, description: undefined } : args))
+
+const strings = (value: unknown): string[] =>
+  typeof value === 'string' ? [value] : value !== null && typeof value === 'object' ? Object.values(value).flatMap(strings) : []
+
+// The JSON text shows a value beside its field name (`"password":"…"`). It also escapes quotes, backslashes and line breaks, so a
+// key after a line break or a project prefix with a quote is looked for in the fields themselves.
+const sendsSecret = (args: Record<string, unknown>) =>
+  scrub(JSON.stringify(args)).rules.length > 0 || strings(args).some(text => {
+    const rules: string[] = []
+    scrubKeys(text, rules)
+    return rules.length > 0 || (project?.patterns ?? []).some(([, pattern]) => text.search(pattern) !== -1)
+  })
 
 const READ_HINT = `Do not try another way to read it. To learn whether a .env-style file sets a variable, call ${ENV_CHECK_TOOL} (load it with ToolSearch first), which never shows the value. Otherwise use a template such as .env.example, or ask the user to run the step and share only what is safe.`
 const SEND_HINT = 'Take the secret out of the call. If the step needs it, ask the user to run it themselves.'
 const FAILED_HINT = 'Do not retry it the same way. Tell the user, who can run the step themselves.'
 const RAN_HINT = 'Do not run it again. Check its effect another way, or tell the user it may have run.'
+const OLD_HINT = 'The file holds the real value there, so the text cannot match. Use an old_string that leaves out the hidden value, such as the lines before or after it.'
 const WRITE_HINT = 'That would replace the real value with the tag. Change only what you need and leave hidden values untouched, or ask the user to make the change.'
 
 // Module state starts over on reload; the counts are this load's.
@@ -348,8 +474,10 @@ const BLOCKED = {
   command: 'secret command',
   commandFile: 'credential file in a command',
   tooMany: 'too many file checks',
+  tooMuch: 'too much glob matching',
   send: 'would send a secret',
   tag: 'would write a hidden-value tag',
+  oldTag: 'hidden-value tag in old_string',
   failedBefore: 'check failed before the call',
   failedAfter: 'check failed after the call started',
   mention: 'credential file mention',
@@ -416,8 +544,9 @@ function show($: EngineInterface) {
 // Reads the project's file. A file that cannot be used leaves the built-in rules on, and one toast says what was skipped,
 // by key name, never by the text of an entry.
 const TOAST_SHOWN = 5
-const loadProject = async ($: EngineInterface, cwd: string) => {
-  const rules = await loadProjectRules($, cwd, BUILT_IN_RULES).catch(() => undefined)
+const loadProject = async ($: EngineInterface, cwd: string, isLatest: () => boolean) => {
+  const rules = await loadProjectRules($, cwd, home, BUILT_IN_RULES).catch(() => undefined)
+  if (!isLatest()) return
   useProjectRules(rules)
   if (!rules || rules.skipped.length === 0) return
   const more = rules.skipped.length - TOAST_SHOWN
@@ -426,20 +555,37 @@ const loadProject = async ($: EngineInterface, cwd: string) => {
   } catch { /* the view lists them too */ }
 }
 
+// Rows and calls can come in before session.start has run, as when Claude Code replaces the hooks process, so every check waits
+// for the rules, but not longer than this. Without them the built-in rules hold, and rules that come late still take effect. Of two
+// loads the one that started last wins.
+const LOAD_WAIT_MS = 3000
+let loading: Promise<void> | undefined
+let loads = 0
+const load = ($: EngineInterface, cwd?: string) => new Promise<void>(resolve => {
+  const id = ++loads
+  const timer = $.clock.after(LOAD_WAIT_MS, resolve)
+  const read = async () => {
+    home = (await $.env.get('HOME')) ?? ''
+    await loadProject($, cwd ?? (await $.session.cwd()), () => id === loads)
+  }
+  void read().catch(() => { /* the built-in rules are on */ }).then(() => (timer.cancel(), resolve()))
+})
+
 // A link named like any file can lead to a credential file.
-const leadsToCredentialFile = async ($: EngineInterface, path: string) => {
+const leadsToCredentialFile = async ($: EngineInterface, path: string, budget = matchBudget()) => {
   const real = (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
-  return real !== undefined && sensitivePath(real, home)
+  return real !== undefined && sensitivePath(real, home, activePaths, budget)
 }
 
 const joinPath = (dir: string, path: string) => path.startsWith('/') || dir === '.' ? path : `${dir.replace(/\/$/, '')}/${path}`
 
-// The words outside quotes that a command reads, as paths: home spelled out, under a plain `cd` before them. A word with `$` or
-// a backtick is left out, an option too, and so is all that echo and printf get, since they open nothing.
+// The words that a command reads, as paths: home spelled out, under a plain `cd` before them. A word with `$` or a backtick is
+// left out, an option too, and so is all that echo and printf get, since they open nothing. A quoted word comes whole. A name that
+// `find` only prints is no file read.
 const fileWords = (command: string) => {
   const runnable = withoutHeredocs(command)
   const passesOutput = PASSES_OUTPUT.test(runnable)
-  const words: { word: string; path: string }[] = []
+  const words: { word: string; path: string; isQuoted: boolean }[] = []
   let dir = '.'
   for (const seg of commandSegments(runnable)) {
     const head = commandHead(seg)
@@ -447,11 +593,17 @@ const fileWords = (command: string) => {
     if (cd) dir = joinPath(dir, withHome(cd[1] ?? '', home))
     if (cd || /^(echo|printf)\b/.test(head)) continue
     const unquoted = unquotedWords(seg)
+    const text = withoutProse(seg, head)
     let cmd: string | undefined = pathWords(head)[0]
-    for (const word of readWords(seg, head, withoutProse(seg, head), passesOutput) ?? []) {
+    for (const word of readWords(seg, head, text, passesOutput) ?? []) {
       const path = withHome(word, home)
       if (word === cmd) cmd = undefined
-      else if (unquoted.has(word) && !word.startsWith('-') && !/[$`]/.test(path)) words.push({ word, path: joinPath(dir, path) })
+      else if (unquoted.has(word) && !word.startsWith('-') && !/[$`]/.test(path)) words.push({ word, path: joinPath(dir, path), isQuoted: false })
+    }
+    if (/^find\b/.test(head) && !passesOutput && !/\s-(?:exec|ok)/.test(head)) continue
+    for (const word of readWords(seg, head, text, passesOutput, true) ?? []) {
+      const path = withHome(word, home)
+      if (word !== '' && !unquoted.has(word) && !word.startsWith('-') && !/[$`]/.test(path)) words.push({ word, path: joinPath(dir, path), isQuoted: true })
     }
   }
   return words
@@ -460,6 +612,7 @@ const fileWords = (command: string) => {
 const FS_CALLS = 32
 const TOO_MANY = `the command needs more than ${FS_CALLS} file system checks`
 const TOO_MANY_HINT = 'Split it into smaller commands, or name the files instead of a pattern.'
+const TOO_MUCH_HINT = `Name fewer files in one call, or tell the user that ${PROJECT_FILE} holds globs that are slow to match.`
 // What may let `*` match a dotfile: a command that can change shell options, whatever it sets (`shopt -s dotglob`, zsh's
 // `setopt globdots` or `set -4`, `eval`, a sourced file, or a command name that is not a plain word, after `then`, `{` or a
 // precommand such as `noglob` too), an option name anywhere, a GLOBIGNORE, or a zsh D qualifier such as `*(D)`. Names are matched
@@ -473,7 +626,7 @@ const dotGlob = (command: string) =>
 // After the name check: expands the globs and braces the shell would (`cat ~/.aw?/credentials`) and follows links (`cat notes`,
 // where notes leads to .env). The deny names the word typed, never where it leads.
 // ponytail: `**` is one level; past FS_CALLS calls it denies, a split command passes.
-const fileReason = async ($: EngineInterface, command: string): Promise<string | undefined> => {
+const fileReason = async ($: EngineInterface, command: string, budget: Budget): Promise<string | undefined> => {
   const dots = dotGlob(command)
   let calls = 0
   const cache = <T>(map: Map<string, Promise<T | undefined>>, key: string, run: () => Promise<T>) => {
@@ -485,9 +638,11 @@ const fileReason = async ($: EngineInterface, command: string): Promise<string |
     return made
   }
   const lists = new Map<string, Promise<FsEntry[] | undefined>>()
-  const reals = new Map<string, Promise<string | undefined>>()
+  const stats = new Map<string, Promise<FsStat | undefined>>()
   const list = (dir: string) => cache(lists, dir, () => $.fs.list(dir))
-  const real = (path: string) => cache(reals, path, async () => (await $.fs.stat(path, { resolve: true })).realPath)
+  const stat = (path: string) => cache(stats, path, () => $.fs.stat(path, { resolve: true }))
+  const real = async (path: string) => (await stat(path))?.realPath
+  const isCredentialFile = (path: string) => sensitivePath(path, home, activePaths, budget)
 
   // Walks a glob a folder at a time. A match keeps its entry when the last part was a pattern.
   const matches = async (pattern: string) => {
@@ -510,18 +665,23 @@ const fileReason = async ($: EngineInterface, command: string): Promise<string |
   }
 
   try {
-    for (const { word, path } of fileWords(command)) {
+    for (const { word, path, isQuoted } of fileWords(command)) {
+      // Quoted text may be a sentence that names a file, so a quoted word counts only when the file is there.
+      if (isQuoted) {
+        if (isCredentialFile(path) && await stat(path)) return `${word} is a credential file`
+        continue
+      }
       const paths = braceWords(path)
       if (!paths) return TOO_MANY
       for (const each of paths) {
         const isPattern = each !== path || isGlob(each)
-        if (sensitivePath(each, home)) return `${word} ${isPattern ? 'matches' : 'is'} a credential file`
+        if (isCredentialFile(each)) return `${word} ${isPattern ? 'matches' : 'is'} a credential file`
         for (const { path: found, dir, entry } of isGlob(each) ? await matches(each) : [{ path: each }]) {
-          if (sensitivePath(found, home)) return `${word} matches a credential file`
+          if (isCredentialFile(found)) return `${word} matches a credential file`
           // A plain entry's own path is its folder's, so one stat per folder covers every match in it.
           const base = entry && !entry.isLink && dir ? await real(dir) : undefined
           const to = base !== undefined && entry ? joinPath(base, entry.name) : await real(found)
-          if (to !== undefined && sensitivePath(to, home)) return `${word} leads to a credential file`
+          if (to !== undefined && isCredentialFile(to)) return `${word} leads to a credential file`
         }
       }
     }
@@ -534,9 +694,8 @@ const fileReason = async ($: EngineInterface, command: string): Promise<string |
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
-    home = (await $.env.get('HOME')) ?? ''
+    await (loading = load($, e.cwd))
     tally.scrubOff = (await $.env.get('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB')) !== '1'
-    await loadProject($, e.cwd)
     show($)
     // The status and the tool matter more than the command: a refused registration must not stop them.
     try { await $.command.register(commandSpec) } catch { /* the status line still shows the counts */ }
@@ -545,6 +704,7 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
+    await (loading ??= load($))
     const args = e as Record<string, unknown>
     const deny = (category: string, reason: string, hint = READ_HINT) => {
       tally.blocked++
@@ -553,20 +713,28 @@ export const register: Register = (on, options) => {
       return { deny: `secret-guard: ${reason}. ${hint}` }
     }
 
-    const pathKey = FILE_TOOLS[e.tool]
-    const path = pathKey ? args[pathKey] : undefined
-    if (typeof path === 'string') {
-      if (sensitivePath(path, home)) return deny(BLOCKED.file, `${path} is a credential file`)
-      if (await leadsToCredentialFile($, path)) return deny(BLOCKED.link, `${path} leads to a credential file`)
+    const budget = matchBudget()
+    try {
+      for (const path of filePaths(e.tool, args)) {
+        if (sensitivePath(path, home, activePaths, budget)) return deny(BLOCKED.file, `${path} is a credential file`)
+        if (await leadsToCredentialFile($, path, budget)) return deny(BLOCKED.link, `${path} leads to a credential file`)
+      }
+      if (SHELL_TOOLS.has(e.tool) && typeof args.command === 'string') {
+        const printed = secretCommand(args.command, home, budget)
+        if (printed) return deny(BLOCKED.command, printed)
+        const reason = await fileReason($, args.command, budget)
+        if (reason) return reason === TOO_MANY ? deny(BLOCKED.tooMany, reason, TOO_MANY_HINT) : deny(BLOCKED.commandFile, reason)
+      }
+    } catch (error) {
+      if (error === TOO_MUCH_MATCHING) return deny(BLOCKED.tooMuch, TOO_MUCH_MATCHING, TOO_MUCH_HINT)
+      throw error
     }
-    if (e.tool === 'Bash' && typeof args.command === 'string') {
-      const printed = secretCommand(args.command, home)
-      if (printed) return deny(BLOCKED.command, printed)
-      const reason = await fileReason($, args.command)
-      if (reason) return reason === TOO_MANY ? deny(BLOCKED.tooMany, reason, TOO_MANY_HINT) : deny(BLOCKED.commandFile, reason)
+    if (!LOCAL_WRITES.has(e.tool) && sendsSecret(args)) return deny(BLOCKED.send, 'this call would send a secret', SEND_HINT)
+    if (writesPlaceholder(e.tool, args)) {
+      return e.tool === 'Edit' && !writesPlaceholder(e.tool, { ...args, old_string: undefined })
+        ? deny(BLOCKED.oldTag, 'old_string holds a hidden-value tag', OLD_HINT)
+        : deny(BLOCKED.tag, 'this call would write a hidden-value tag', WRITE_HINT)
     }
-    if (!LOCAL_WRITES.has(e.tool) && scrub(JSON.stringify(args)).rules.length > 0) return deny(BLOCKED.send, 'this call would send a secret', SEND_HINT)
-    if (writesPlaceholder(e.tool, args)) return deny(BLOCKED.tag, 'this call would write a hidden-value tag', WRITE_HINT)
 
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError) return ran
@@ -596,6 +764,7 @@ export const register: Register = (on, options) => {
 
   // A file added with `@` raises no tool.call. Its deny reason reaches only the debug log, so a toast tells the user.
   on('prompt.mention', async ($, e, next) => {
+    await (loading ??= load($))
     if (!sensitivePath(e.path, home) && !(await leadsToCredentialFile($, e.path))) return next(e)
     tally.blocked++
     record('blocked', '@ mention', BLOCKED.mention)
@@ -614,7 +783,8 @@ export const register: Register = (on, options) => {
   const doors: { door?: readonly SessionAppendDoor[] } = options.skipBypassedRows === true
     ? { door: ['prompt', 'command', 'response', 'tool-result', 'delivery', 'note', 'notice', 'queue'] }
     : {}
-  on('session.append', doors, ($, e, next) => {
+  on('session.append', doors, async ($, e, next) => {
+    await (loading ??= load($))
     const found: string[] = []
     const content = scrubDeep(e.message.content, found)
     if (found.length === 0) return next(e)

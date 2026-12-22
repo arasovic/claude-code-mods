@@ -7,6 +7,15 @@ const TTL_MS = { '5m': 300_000, '1h': 3_600_000 }
 // Typed at the terminal, over Remote Control, or in an SDK host such as the desktop app.
 const USER_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 
+// The model settings that run another model in plan mode, and its family. $.session.model() names the one outside it.
+const PLAN_FAMILIES = new Map<unknown, 'opus' | 'sonnet'>([
+  ['opusplan', 'opus'],
+  ['opusplan[1m]', 'opus'],
+  ['haiku', 'sonnet'],
+])
+// After a reply of more tokens than this, input and output together, the next request does not go to opus. [1m] does not raise it.
+const OPUS_PLAN_LIMIT = 200_000
+
 const MISS_LABELS: Readonly<Record<string, string>> = {
   system_prompt_changed: 'system prompt changed',
   tools_changed: 'tools changed',
@@ -48,11 +57,29 @@ export function cacheStatus(now: number, cache: SessionPromptCache | undefined, 
 
 // The engine moves the expiry with every request, so this is a reading and the clock does the counting.
 let snapshot: SessionPromptCache | undefined
+// The model that the request behind the snapshot went to, as $.session.model() spells it, and the size of its reply.
+let snapshotModel: string | undefined
+let snapshotTokens = 0
 let missed: string | undefined
 let shown: Status | undefined
 
+// The family of the next request's model, while plan mode sends it to another one than $.session.model().
+async function planFamily($: EngineInterface) {
+  try {
+    if ((await $.state.get({ plugin: 'engine', key: 'mode' })).value !== 'plan') return undefined
+    const setting = (await $.config.list()).find(row => row.key === 'model')?.value
+    const family = PLAN_FAMILIES.get(setting)
+    return family === 'opus' && snapshotTokens > OPUS_PLAN_LIMIT ? undefined : family
+  } catch {
+    return undefined
+  }
+}
+
 async function tick($: EngineInterface) {
-  const status = cacheStatus(await $.clock.now(), snapshot, missed)
+  const [now, family, model] = await Promise.all([$.clock.now(), planFamily($), $.session.model().catch(() => undefined)])
+  // Each model has a cache of its own. The engine still calls the old one warm after a switch, but the next message cannot read it.
+  const isSwitched = snapshotModel !== undefined && (family ? !snapshotModel.toLowerCase().includes(family) : model !== undefined && model !== snapshotModel)
+  const status = cacheStatus(now, snapshot && isSwitched ? { ...snapshot, isWarm: false } : snapshot, missed)
   if (JSON.stringify(status) !== JSON.stringify(shown)) {
     shown = status
     $.ui.invalidate('ui.render')
@@ -74,6 +101,12 @@ export const register: Register = (on, options) => {
     const cache = (await $.session.usage()).promptCache
     if (cache !== undefined) snapshot = cache
     const usage = result.usage
+    // Without a response the cache is still the one before this request.
+    if (usage) {
+      // The request's own model: a skill can name another one than the session's, for its turn alone.
+      snapshotModel = e.model
+      snapshotTokens = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens + usage.output_tokens
+    }
     // lastMissCauses names the latest miss, which may be older than this request, so the request's own usage decides:
     // it wrote more than it read, and either read nothing or its causes differ from the snapshot before it.
     // A request with nothing cached before it, the first of a session for one, has nothing to miss.
@@ -137,7 +170,8 @@ export const register: Register = (on, options) => {
   // shows here. An automatic compaction needs neither: the request after it restarts the clock.
   on('command.run', { command: 'compact' }, async ($, e, next) => {
     const result = await next(e)
-    await forget($)
+    // A compaction that ran leaves recacheTokens out until the next response. An empty, cancelled or failed one leaves the cache as it was.
+    if ((await $.session.usage()).promptCache?.recacheTokens === undefined) await forget($)
     return result
   })
 }

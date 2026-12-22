@@ -10,7 +10,7 @@ Adds a turn summary and names the running tool in the spinner. The terminal show
 - **Beside the message box in the desktop app** (Code tab): the same parts in a small cell, 26 columns wide and 3 rows high at most. While Claude works, it shows the running turn. After that, it shows the last finished turn.
 - **In the spinner**, while a tool runs: its name and how long it has been running.
 
-Subagent work counts toward the turn that started it.
+Subagent work counts toward the turn that the agent starts in. What a background agent does after that turn ends is not counted. Neither is the work of an agent that it starts then. A forked skill that you type runs outside a turn. While it runs, the cell counts its work alone.
 
 The desktop app does not draw the "Worked for …" line, so the terminal keeps the line and the desktop gets the cell. The cell is narrower when the window leaves less room. Then it drops parts, the least useful first: subagents, requests, tool calls, tokens. Failures and the cache hit rate stay the longest. The cell is hidden when no part fits, and before the first turn has any numbers.
 

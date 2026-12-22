@@ -37,25 +37,32 @@ export const isStale = (entry: Entry, now: number) => now - entry.at > STALE_MS
 export const recentFiles = (files: Record<string, number>, now: number) =>
   Object.fromEntries(Object.entries(files).filter(([, editedAt]) => typeof editedAt === 'number' && now - editedAt <= WINDOW_MS))
 
-// The newest edit of `path` by another session within the window.
-export function findClash(others: readonly Other[], path: string, now: number): Clash | undefined {
-  let found: Clash | undefined
+// Each other session's edit of `path` within the window, newest first.
+export function findClashes(others: readonly Other[], path: string, now: number): Clash[] {
+  const found: Clash[] = []
   for (const { id, entry } of others) {
     const editedAt = entry.files[path]
-    if (typeof editedAt !== 'number' || now - editedAt > WINDOW_MS) continue
-    if (!found || editedAt > found.editedAt) found = { id, path, editedAt, label: entry.label, cwd: entry.cwd }
+    if (typeof editedAt === 'number' && now - editedAt <= WINDOW_MS) found.push({ id, path, editedAt, label: entry.label, cwd: entry.cwd })
   }
-  return found
+  return found.sort((a, b) => b.editedAt - a.editedAt)
 }
 
 const lastName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? ''
 const ago = (ms: number) => (ms < 60_000 ? 'just now' : `${Math.floor(ms / 60_000)} min ago`)
 
-export function noteText(c: Clash, now: number) {
-  const folder = lastName(c.cwd)
-  const who = c.label ? 'another Claude Code session' : `another Claude Code session${folder ? ` in ${folder}` : ''}`
-  const prompt = c.label ? ` (its first prompt: "${c.label}")` : ''
-  return `clash-alert: ${who} edited ${c.path} ${ago(now - c.editedAt)}${prompt}. Read the file again before you edit it, and keep that session's changes unless the user asks otherwise.`
+// The note arrives with the result of the edit, so a successful edit is already in the file.
+export function noteText(clashes: readonly Clash[], now: number, isFailed: boolean) {
+  const edits = clashes.map((c, i) => {
+    const folder = lastName(c.cwd)
+    const who = c.label ? 'another Claude Code session' : `another Claude Code session${folder ? ` in ${folder}` : ''}`
+    const prompt = c.label ? ` (its first prompt: "${c.label}")` : ''
+    return `${who} edited ${i === 0 ? c.path : 'it'} ${ago(now - c.editedAt)}${prompt}`
+  })
+  const changes = clashes.length > 1 ? "those sessions' changes" : "that session's changes"
+  const advice = isFailed
+    ? `Read the file again before you edit it, and keep ${changes} unless the user asks otherwise.`
+    : `Your edit went through. Read the file again, and if your edit removed any of ${changes}, put them back unless the user asks otherwise.`
+  return `clash-alert: ${edits.join(', and ')}. ${advice}`
 }
 
 export function toastText(c: Clash, now: number) {
@@ -71,7 +78,60 @@ export async function makeLabel(line: string, redact: (text: string) => Promise<
   return chars.length > MAX_LABEL ? `${chars.slice(0, MAX_LABEL - 1).join('')}…` : masked
 }
 
-const firstLine = (text: string) => text.split('\n').map(line => line.trim()).find(Boolean) ?? ''
+// The prompt waits for the label, and a paste can hold anything: the code below reads each character of this start a few times at most.
+const MAX_SCAN = 100_000
+// What opens a block that the app adds: a comment such as the desktop's "<!-- reply 1 -->", a paste, a reminder, or the file open in the IDE.
+const ADDED = /<!--|<(pasted_content|system-reminder|ide_\w+)\b/g
+// A tag, with its name when it is an opening one. It ends at the next < at the latest, so a failed match reads no further.
+const TAG = /<(?:\/[a-z][\w:.-]*|([a-z][\w:.-]*)(?:[\s/](?:"[^"<>]*"|'[^'<>]*'|[^"'<>])*)?)>/iy
+
+// The line without the tags around it: one that has the line to itself, and one that the line closes again at its end.
+function typedPart(line: string) {
+  let from = 0
+  let to = line.length
+  const isSpace = (at: number) => /\s/.test(line.charAt(at))
+  // Where each name is first closed. A tag that is closed before the end of the line is part of the text.
+  let closers: Map<string, number> | undefined
+  for (;;) {
+    while (from < to && isSpace(from)) from++
+    while (to > from && isSpace(to - 1)) to--
+    TAG.lastIndex = from
+    const tag = TAG.exec(line)
+    if (!tag) break
+    if (TAG.lastIndex === to) return ''
+    if (!closers) {
+      closers = new Map()
+      for (const m of line.matchAll(/<\/([a-z][\w:.-]*)>/gi)) if (!closers.has(m[1]!)) closers.set(m[1]!, m.index)
+    }
+    const name = tag[1]
+    const close = name === undefined ? undefined : closers.get(name)
+    if (close === undefined || close + name!.length + 3 !== to) break
+    from += tag[0].length
+    to = close
+  }
+  return line.slice(from, to)
+}
+
+export function firstLine(text: string) {
+  // The cut falls between lines, so no line ends in half a key.
+  const lineEnd = text.length > MAX_SCAN ? text.lastIndexOf('\n', MAX_SCAN) : -1
+  const start = text.slice(0, lineEnd > 0 ? lineEnd : MAX_SCAN)
+  for (let at = 0; at < start.length; ) {
+    ADDED.lastIndex = at
+    const block = ADDED.exec(start)
+    for (const line of start.slice(at, block?.index).split('\n')) {
+      const typed = typedPart(line)
+      if (typed) return typed
+    }
+    if (!block) break
+    // A block that is not closed runs to the end: what follows its start may be a paste.
+    const close = start.indexOf(block[1] ? `</${block[1]}` : '-->', ADDED.lastIndex)
+    const end = close < 0 ? -1 : start.indexOf('>', close)
+    if (end < 0) break
+    at = end + 1
+  }
+  return ''
+}
 
 const isTyped = (e: PromptSubmitInput) => !e.command && !e.isMeta && USER_ORIGINS.has(e.origin.kind) && !SHELL.test(e.text)
 
@@ -95,7 +155,7 @@ async function readOthers($: EngineInterface, ownId: string, now: number) {
   return read.filter((other): other is Other => other !== undefined)
 }
 
-type State = { labelled: boolean; label: string; files: Record<string, number>; warned: Set<string>; seeding?: Promise<void> }
+type State = { labelled: boolean; label: string; files: Record<string, number>; warned: Set<string>; toasted: Set<string>; seeding?: Promise<void> }
 
 // A reload starts this module afresh in a running session. Before its first label or record, once per session, what the own key holds
 // comes back: the label, and the edits that still count. What this instance already has wins, and a store that cannot be read changes nothing.
@@ -124,7 +184,7 @@ async function record($: EngineInterface, state: State, id: string, path: string
 }
 
 export const register: Register = on => {
-  const state: State = { labelled: false, label: '', files: {}, warned: new Set() }
+  const state: State = { labelled: false, label: '', files: {}, warned: new Set(), toasted: new Set() }
 
   // The label is set once, from the first prompt the person types.
   on('prompt.submit', async ($, e, next) => {
@@ -145,19 +205,24 @@ export const register: Register = on => {
     if (path === undefined || r.deny !== undefined) return r
     try {
       const [now, id] = await Promise.all([$.clock.now(), $.session.id()])
-      const clash = findClash(await readOthers($, id, now).catch(() => []), path, now)
-
+      // The own record goes first. Of two sessions that edit at the same moment, the one that reads last then sees the other's.
       if (!r.isError) {
         await seeded($, state)
         await record($, state, id, path, now).catch(() => undefined)
       }
 
-      if (!clash) return r
-      const warning = `${clash.id}\n${path}\n${clash.editedAt}`
-      if (state.warned.has(warning)) return r
-      state.warned.add(warning)
-      $.ui.toast(toastText(clash, now), { timeoutMs: TOAST_MS })
-      return { ...r, context: [...(r.context ?? []), noteText(clash, now)] }
+      const warning = (c: Clash) => `${c.id}\n${path}\n${c.editedAt}`
+      const others = await readOthers($, id, now).catch(() => [])
+      const clashes = findClashes(others, path, now).filter(c => !state.warned.has(warning(c)))
+      if (clashes.length === 0) return r
+      for (const clash of clashes) {
+        // A refused permission is an error too. An edit that did not go through is tried again, and the next try needs the note.
+        if (!r.isError) state.warned.add(warning(clash))
+        if (state.toasted.has(warning(clash))) continue
+        state.toasted.add(warning(clash))
+        $.ui.toast(toastText(clash, now), { timeoutMs: TOAST_MS })
+      }
+      return { ...r, context: [...(r.context ?? []), noteText(clashes, now, r.isError === true)] }
     } catch {
       // A failing store or clock must not break the edit.
       return r
@@ -172,6 +237,7 @@ export const register: Register = on => {
     state.label = ''
     state.files = {}
     state.warned.clear()
+    state.toasted.clear()
     state.seeding = undefined
     return next(e)
   })
