@@ -114,6 +114,14 @@ test('the same edit of another session warns once, and a newer edit of it warns 
   expect(toasts).toHaveLength(2)
 })
 
+test('two sessions that edited the file at the same time are two clashes', async ($, on) => {
+  const { edit, toasts, held } = setup($, on, { 'session:other': entry({ [CART]: NOW - MIN }) })
+  await edit(CART)
+  held.set('session:third', entry({ [CART]: NOW - MIN }, { label: 'Rewrite the totals' }))
+  expect((await edit(CART)).context?.[0]).toContain('Rewrite the totals')
+  expect(toasts).toHaveLength(2)
+})
+
 test('when several sessions edited the file, one note names each of them, newest first', async ($, on) => {
   const { edit, toasts, clock, held } = setup($, on, {
     'session:b': entry({ [CART]: NOW - 10 * MIN }, { label: 'Rewrite the totals' }),
@@ -197,6 +205,24 @@ test('a failed edit gets the note but is not recorded, and a refused call gets n
   expect((await s.edit(CART)).context).toBeUndefined()
 })
 
+test('each failed try gets the note, and the clash gets one toast', async ($, on) => {
+  const s = setup($, on, { 'session:other': entry({ [CART]: NOW - 5 * MIN }) })
+  s.result = 'error'
+  for (let i = 0; i < 10; i++) expect((await s.edit(CART)).context).toHaveLength(1)
+  s.result = 'ok'
+  expect((await s.edit(CART)).context).toHaveLength(1)
+  expect(s.toasts).toHaveLength(1)
+
+  // Another edit of that session is another clash, and a new session is told anew.
+  s.held.set('session:other', entry({ [CART]: NOW }))
+  s.result = 'error'
+  await s.edit(CART)
+  expect(s.toasts).toHaveLength(2)
+  await s.end()
+  await s.edit(CART)
+  expect(s.toasts).toHaveLength(3)
+})
+
 test('keys older than 24 hours are dropped, and fresher ones are kept', async ($, on) => {
   const { edit, held } = setup($, on, {
     'session:crashed': entry({ [CART]: NOW - 25 * HOUR }),
@@ -219,9 +245,20 @@ test('session.end deletes only its own key, and the next session starts afresh',
   expect([...held.keys()]).toEqual(['session:other'])
 
   // After /clear the process goes on as a new session: no label yet, and the other session's edit warns again.
+  // The files of the session that ended are not its own.
+  expect((await edit(USER)).context).toBeUndefined()
+  expect(own()).toEqual({ label: '', cwd: '/work/shop', at: NOW, files: { [USER]: NOW } })
   expect((await edit(CART)).context).toHaveLength(1)
   expect(toasts).toHaveLength(2)
-  expect(own()!.label).toBe('')
+})
+
+test('a session that goes on after another one ended reads its own key back', async ($, on) => {
+  const { edit, own, end, held } = setup($, on)
+  await edit(USER)
+  await end('resume')
+  held.set('session:me', entry({ [CART]: NOW - 10 * MIN }, { label: 'Plan the checkout' }))
+  await edit(USER)
+  expect(own()).toEqual({ label: 'Plan the checkout', cwd: '/work/shop', at: NOW, files: { [CART]: NOW - 10 * MIN, [USER]: NOW } })
 })
 
 test('an unload keeps the session key, and every other reason deletes it', async ($, on) => {
@@ -317,8 +354,25 @@ test('the label skips the markup around what the person typed', async ($, on) =>
 
 test('the first line is what the person typed around the blocks and tags', () => {
   expect(firstLine('Look at <!-- a --> this')).toBe('Look at')
-  expect(firstLine(' <!-- a --><!-- b --> <a><b>Fix</b> the bug</a> </b> ')).toBe('Fix</b> the bug')
-  expect(firstLine('</div> is missing')).toBe('is missing')
+  expect(firstLine(' <!-- a --><!-- b --> <a id="1"> <b:c>Fix</b> the bug</b:c> </a> ')).toBe('Fix</b> the bug')
+  expect(firstLine('<Task>\nFix the bug\n</Task>')).toBe('Fix the bug')
+  expect(firstLine('<a>\n</b>\n<br/>\n  <a x="1" y=\'2\'>  \nFix the bug')).toBe('Fix the bug')
+  expect(firstLine('<a><b></a>\nFix the bug')).toBe('Fix the bug')
+  // A tag that is part of what the person says stays, whole.
+  for (const typed of [
+    '<T extends Foo<Bar>> fails to compile',
+    '<a x="1>2"> fix this',
+    '<a x="1>2">fix this</a>',
+    '</div> is missing',
+    'fix the closing </div>',
+    '<Button> is too wide',
+    '<b>Fix</b> the <b>bug</b>',
+    '<a>Fix the bug</b>',
+    '<a>Fix the bug</ab>',
+    '<https://example.com/x> is down',
+    '<br> <br>',
+  ])
+    expect(firstLine(typed)).toBe(typed)
   expect(firstLine('a </b')).toBe('a </b')
   expect(firstLine('<T is not closed')).toBe('<T is not closed')
   expect(firstLine('1 > 0 </ 2>')).toBe('1 > 0 </ 2>')
@@ -338,15 +392,21 @@ test('a long prompt is read up to a line end, and a long first line is still a l
 })
 
 test('a hostile megabyte does not hold the prompt', () => {
-  const shapes = ['<!--', '</a', '</a>', '<a>', '<pasted_content', '<pasted_content ', '<pasted_content</pasted_content ', '<a <a', '<!-->', '<ide_a></ide_a', ' ', '\n', '<', '</a>x', '<ide_']
+  const shapes = ['<!--', '</a', '</a>', '<a>', '<pasted_content', '<pasted_content ', '<pasted_content</pasted_content ', '<a <a', '<!-->', '<ide_a></ide_a', ' ', '\n', '<', '</a>x', '<ide_', 'a', '"', "'", '<a "', '<a "\'', '""']
   for (const shape of shapes) {
     const many = shape.repeat(Math.ceil(1_000_000 / shape.length))
-    for (const text of [many, `Fix this\n${many}`, `${many} x`, `x ${many}`, `<${many}>`]) {
+    for (const text of [many, `Fix this\n${many}`, `${many} x`, `x ${many}`, `<${many}>`, `<a ${many}`, `<a>${many.slice(0, 99_000)}</a>`]) {
       const started = performance.now()
       firstLine(text)
       expect(performance.now() - started, JSON.stringify(text.slice(0, 40))).toBeLessThan(250)
     }
   }
+  // Tags closed in turn, down to the text in the middle.
+  const names = Array.from({ length: 6_000 }, (_, i) => `a${i}`)
+  const nested = `${names.map(n => `<${n}>`).join('')}Fix${names.toReversed().map(n => `</${n}>`).join('')}`
+  const started = performance.now()
+  expect(firstLine(nested).slice(0, 20)).toBe('Fix')
+  expect(performance.now() - started).toBeLessThan(250)
 })
 
 test('the label is masked, and empty when masking fails', async ($, on) => {

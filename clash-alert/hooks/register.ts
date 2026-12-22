@@ -78,29 +78,36 @@ export async function makeLabel(line: string, redact: (text: string) => Promise<
   return chars.length > MAX_LABEL ? `${chars.slice(0, MAX_LABEL - 1).join('')}…` : masked
 }
 
-// The prompt waits for the label, and a paste can hold anything: the code below reads each character of this start a fixed number of times.
+// The prompt waits for the label, and a paste can hold anything: the code below reads each character of this start a few times at most.
 const MAX_SCAN = 100_000
 // What opens a block that the app adds: a comment such as the desktop's "<!-- reply 1 -->", a paste, a reminder, or the file open in the IDE.
 const ADDED = /<!--|<(pasted_content|system-reminder|ide_\w+)\b/g
-const TAG = /^<\/?[a-z]/i
-const CLOSING_TAG = /^<\/[a-z]/i
+// A tag, with its name when it is an opening one. It ends at the next < at the latest, so a failed match reads no further.
+const TAG = /<(?:\/[a-z][\w:.-]*|([a-z][\w:.-]*)(?:[\s/](?:"[^"<>]*"|'[^'<>]*'|[^"'<>])*)?)>/iy
 
-// The line without the tags it opens with and the closing ones it ends with.
+// The line without the tags around it: one that has the line to itself, and one that the line closes again at its end.
 function typedPart(line: string) {
   let from = 0
   let to = line.length
   const isSpace = (at: number) => /\s/.test(line.charAt(at))
+  // Where each name is first closed. A tag that is closed before the end of the line is part of the text.
+  let closers: Map<string, number> | undefined
   for (;;) {
     while (from < to && isSpace(from)) from++
-    const end = TAG.test(line.slice(from, from + 3)) ? line.indexOf('>', from) : -1
-    if (end < 0) break
-    from = end + 1
-  }
-  for (;;) {
     while (to > from && isSpace(to - 1)) to--
-    const open = line.charAt(to - 1) === '>' ? line.lastIndexOf('</', to) : -1
-    if (open < from || !CLOSING_TAG.test(line.slice(open, open + 3)) || line.indexOf('>', open) !== to - 1) break
-    to = open
+    TAG.lastIndex = from
+    const tag = TAG.exec(line)
+    if (!tag) break
+    if (TAG.lastIndex === to) return ''
+    if (!closers) {
+      closers = new Map()
+      for (const m of line.matchAll(/<\/([a-z][\w:.-]*)>/gi)) if (!closers.has(m[1]!)) closers.set(m[1]!, m.index)
+    }
+    const name = tag[1]
+    const close = name === undefined ? undefined : closers.get(name)
+    if (close === undefined || close + name!.length + 3 !== to) break
+    from += tag[0].length
+    to = close
   }
   return line.slice(from, to)
 }
@@ -148,7 +155,7 @@ async function readOthers($: EngineInterface, ownId: string, now: number) {
   return read.filter((other): other is Other => other !== undefined)
 }
 
-type State = { labelled: boolean; label: string; files: Record<string, number>; warned: Set<string>; seeding?: Promise<void> }
+type State = { labelled: boolean; label: string; files: Record<string, number>; warned: Set<string>; toasted: Set<string>; seeding?: Promise<void> }
 
 // A reload starts this module afresh in a running session. Before its first label or record, once per session, what the own key holds
 // comes back: the label, and the edits that still count. What this instance already has wins, and a store that cannot be read changes nothing.
@@ -177,7 +184,7 @@ async function record($: EngineInterface, state: State, id: string, path: string
 }
 
 export const register: Register = on => {
-  const state: State = { labelled: false, label: '', files: {}, warned: new Set() }
+  const state: State = { labelled: false, label: '', files: {}, warned: new Set(), toasted: new Set() }
 
   // The label is set once, from the first prompt the person types.
   on('prompt.submit', async ($, e, next) => {
@@ -211,6 +218,8 @@ export const register: Register = on => {
       for (const clash of clashes) {
         // A refused permission is an error too. An edit that did not go through is tried again, and the next try needs the note.
         if (!r.isError) state.warned.add(warning(clash))
+        if (state.toasted.has(warning(clash))) continue
+        state.toasted.add(warning(clash))
         $.ui.toast(toastText(clash, now), { timeoutMs: TOAST_MS })
       }
       return { ...r, context: [...(r.context ?? []), noteText(clashes, now, r.isError === true)] }
@@ -228,6 +237,7 @@ export const register: Register = on => {
     state.label = ''
     state.files = {}
     state.warned.clear()
+    state.toasted.clear()
     state.seeding = undefined
     return next(e)
   })
