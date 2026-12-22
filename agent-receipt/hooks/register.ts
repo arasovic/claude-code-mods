@@ -149,8 +149,8 @@ export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: 
   // A mod's own tool is answered by that mod, so 'answered' is no news here.
   const bad = (['failed', 'withheld', 'refused'] as const).flatMap(o => (run.outcomes.has(o) ? [`${LABELS[o]}: ${run.outcomes.get(o)}`] : []))
   if (bad.length) lines.push(`Other calls ${bad.join(', ')}`)
-  // Their receipts went to this agent alone.
-  if (run.calls.has('Agent')) lines.push('The calls of the agents that it started are not in this receipt.')
+  // Their receipts went to this agent alone. A skill can run as an agent too, and its call does not say which it was.
+  if (run.calls.has('Agent') || run.calls.has('Skill')) lines.push('The calls of any agent that it started are not in this receipt.')
 
   return lines.join('\n')
 }

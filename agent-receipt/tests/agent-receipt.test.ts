@@ -267,11 +267,13 @@ test('no text the agent chose hides another row', async () => {
   expect((await ask('a2', short)).text).toBe(lines(HEADER, 'Commands: 2 run, 0 failed', '- ok: echo "[REDACTED]" > key.pem (+2 lines)', '- ok: cat > a.txt <<EOF (+2 lines)'))
 })
 
-test('a receipt that counts an Agent call says that the calls of those agents are not in it', async () => {
+test('a receipt that counts an Agent or a Skill call says that the calls of those agents are not in it', async () => {
   const { call, ask } = setup()
   call('a1', 'Agent', { prompt: 'go' })
   call('a1', 'Read', { file_path: '/a' })
-  expect((await ask('a1')).text).toBe(lines(HEADER, 'Other calls: Agent 1, Read 1', 'The calls of the agents that it started are not in this receipt.'))
+  expect((await ask('a1')).text).toBe(lines(HEADER, 'Other calls: Agent 1, Read 1', 'The calls of any agent that it started are not in this receipt.'))
+  call('a2', 'Skill', { skill: 'review' })
+  expect((await ask('a2')).text).toBe(lines(HEADER, 'Other calls: Skill 1', 'The calls of any agent that it started are not in this receipt.'))
 })
 
 test('a Bash call without a command is in the receipt', async ($, on) => {
