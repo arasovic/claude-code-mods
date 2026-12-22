@@ -284,8 +284,12 @@ test('a skill that names its own model leaves the session cold', async ($, on) =
 
 test('a setting that runs another model in plan mode is cold when plan mode starts or ends, and counts inside it', async ($, on) => {
   const { clock, engine, respond, band } = await setup($, on)
-  for (const setting of ['opusplan', 'opusplan[1m]', 'haiku']) {
-    Object.assign(engine, { setting, model: 'sonnet', mode: 'default', asks: undefined })
+  for (const [setting, model, asks] of [
+    ['opusplan', 'claude-sonnet-5-6', 'claude-opus-5-6'],
+    ['opusplan[1m]', 'claude-sonnet-5-6', 'My-Opus[1m]'],
+    ['haiku', 'claude-haiku-5-5', 'claude-sonnet-5-6'],
+  ] as const) {
+    Object.assign(engine, { setting, model, mode: 'default', asks: undefined })
     await respond(HIT)
     await clock.advance(1000)
     expect(await band()).toBe('● cache 4:59')
@@ -293,7 +297,7 @@ test('a setting that runs another model in plan mode is cold when plan mode star
     engine.mode = 'plan'
     await clock.advance(1000)
     expect(await band()).toBe('● cache cold')
-    engine.asks = 'opus'
+    engine.asks = asks
     await respond(WRITE)
     await clock.advance(1000)
     expect(await band()).toBe('● cache 4:59')
@@ -301,6 +305,57 @@ test('a setting that runs another model in plan mode is cold when plan mode star
     engine.mode = 'default'
     await clock.advance(1000)
     expect(await band()).toBe('● cache cold')
+  }
+})
+
+test('opusplan past 200k tokens stays on the model of the session in plan mode, until a smaller reply', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  const reply = (total: number): TurnUsage => ({ ...HIT, input_tokens: 10, cache_creation_input_tokens: 90, output_tokens: 1000, cache_read_input_tokens: total - 1100 })
+  for (const setting of ['opusplan', 'opusplan[1m]']) {
+    Object.assign(engine, { setting, model: 'sonnet', mode: 'plan', asks: 'opus' })
+    // The request that passed the limit went to opus, and the next one goes to sonnet.
+    await respond(reply(200_001))
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache cold')
+    engine.asks = 'sonnet'
+    await respond(reply(200_001))
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache 4:59')
+    await respond(null)
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache 4:59')
+    // The end of plan mode changes no model then.
+    engine.mode = 'default'
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache 4:58')
+
+    engine.mode = 'plan'
+    await respond(reply(200_000))
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache cold')
+  }
+  // haiku has no such limit.
+  Object.assign(engine, { setting: 'haiku', model: 'haiku', asks: 'sonnet' })
+  await respond(reply(250_000))
+  await clock.advance(1000)
+  expect(await band()).toBe('● cache 4:59')
+})
+
+test('a new setting that names the model plan mode already ran keeps the count', async ($, on) => {
+  const { clock, engine, respond, band } = await setup($, on)
+  for (const [setting, model, planned] of [
+    ['opusplan', 'sonnet', 'opus'],
+    ['haiku', 'haiku', 'sonnet'],
+  ] as const) {
+    Object.assign(engine, { setting, model, mode: 'plan', asks: planned })
+    await respond(HIT)
+    Object.assign(engine, { setting: planned, model: planned })
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache 4:59')
+    // And back.
+    Object.assign(engine, { setting, model })
+    await clock.advance(1000)
+    expect(await band()).toBe('● cache 4:58')
   }
 })
 

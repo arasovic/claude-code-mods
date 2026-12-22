@@ -32,7 +32,7 @@ The dot takes its color from your theme.
 
 Each model has its own cache. After you switch the model, the line reads `cold`, since the next message cannot read the old model's cache. Switch back before you send a message, and the count goes on.
 
-Two more things change the model. The settings `opusplan` and `haiku` run another model in plan mode, so with them the line reads `cold` after you turn plan mode on or off. A skill can name its own model for one turn, so the line reads `cold` after it.
+Two more things change the model. The settings `opusplan` and `haiku` run another model in plan mode, so with them the line reads `cold` after you turn plan mode on or off. After a reply of more than 200,000 tokens, `opusplan` keeps its normal model in plan mode, and the line follows that. A skill can name its own model for one turn, so the line reads `cold` after it.
 
 When a request misses the cache, the line also says why. It stays until you send your next prompt; a later miss replaces it:
 
@@ -52,6 +52,7 @@ On other setups, leave it off. With it on, a compaction while the session is idl
 
 - The mod needs Claude Code 2.1.333 or later. Older builds do not report the cache, so the line stays empty.
 - The line knows only the cache of the last request. When a message went to another model and you switch back, the line reads `cold` until your next message, while the first model's cache may still be warm.
+- In plan mode with `opusplan` or `haiku`, the mod knows the next model only by its family. A custom model ID without `opus` or `sonnet` in it reads `cold` there, and another version of the same family counts as the same model.
 - Some accounts have a server-side feature that renews the cache while you are away. When it is on, the cache lives longer than the timer shows. A mod cannot see whether it is on.
 - The missed cause is Claude Code's best guess. The first request after a start, `/clear` or a compaction writes a new cache, so it shows no cause.
 - Two misses in a row with the same causes show only the first, when the second still read some of the cache.
