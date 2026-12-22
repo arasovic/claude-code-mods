@@ -79,7 +79,8 @@ Turn it on only on a Team or Enterprise plan or with managed settings. On any ot
   This happens on Team and Enterprise plans and on a machine with managed settings. Your prompts, pasted text, Claude's replies and tool results are still hidden, and the blocks still hold.
 - The mod looks up the globs, braces and links of a shell command in the file system. This check has limits:
   - It expands globs and follows links only in words with no quote or backslash. A quoted or escaped glob, or a quoted link, is not looked up. A credential file name in it is still blocked.
-  - A quoted name with a space (`cat "deploy/my key.pem"`), or a quoted name after a `cd`, is blocked only when that file exists, because quoted text can also be a sentence. A name that Claude searches for (`grep "prod.pem" README.md`) is not a file to read.
+  - A quoted name with a space (`cat "deploy/my key.pem"`), or a quoted name after a `cd`, is blocked only when that file exists, because quoted text can also be a sentence.
+  - A credential file name that Claude searches for is blocked too, because the mod does not know which word of a command is the search pattern. With a project glob `*.pem`, `grep "prod.pem" README.md` does not run.
   - It does not look into heredoc bodies, `bash -c "…"` text, or what `echo` and `printf` print.
   - A relative path is looked up in the shell's current folder, so a `cd` in an earlier command counts. A plain `cd <folder>` earlier in the same command counts too, but a `cd` there with a quote or a `$` sends the check to the wrong folder.
   - `**` matches one folder level, like `*`. As in the shell, `*` skips a dotfile, so `cat *` does not check `.env`, but `cat .*` does. When the command may turn on dotglob (`shopt`, `set`, `setopt`, `eval`, `source`, `GLOBIGNORE`, or zsh's `*(D)`), `*` matches a dotfile too. The check assumes your shell profile does not turn dotglob on.

@@ -1,6 +1,7 @@
 import { expect, mock, test, type Engine, type TestBody } from 'claude-code/testing'
 
-import { globRule, MAX_BYTES } from '../hooks/project-rules'
+import { globRule, matchBudget, MATCH_STEPS, MAX_BYTES } from '../hooks/project-rules'
+import { pathWords } from '../hooks/shell-read'
 
 // Synthetic values, built so this file holds no literal that a scanner flags.
 const ACME = 'acme_' + 'Ab1'.repeat(8)
@@ -9,18 +10,18 @@ const tag = (rule: string) => '[secret-guard' + ': ' + rule + ']'
 const FILE = '/w/.claude/secret-guard.json'
 const RULES = { files: ['deploy/*.sec', '*.vault', 'conf/**/*.pem'], patterns: { 'acme-token': { prefix: 'acme_', chars: 'alnum', length: 24 } } }
 
-type State = { file?: unknown; size?: number; result: unknown; at?: string; there?: string[]; names?: string[] }
+type State = { file?: unknown; size?: number; kind?: 'dir'; result: unknown; at?: string; there?: string[]; names?: string[] }
 
 // Starts a session in /w. The project file is whatever state.file holds: text as it is, anything else as JSON, none when undefined.
 // It stands at state.at. state.there lists the other paths that exist, and state.names what every folder holds.
-const setUp = async ($: Engine, on: Parameters<TestBody>[1], state: State, cwd = '/w') => {
+const setUp = async ($: Engine, on: Parameters<TestBody>[1], state: State, cwd = '/w', isStarted = true) => {
   const toasts: string[] = []
   const reads: string[] = []
   const text = () => state.file === undefined || typeof state.file === 'string' ? state.file : JSON.stringify(state.file)
   mock.env(on, { HOME: '/Users/me' })
   on('fs.stat', (_$, e) => {
     const content = text()
-    if (e.path === (state.at ?? FILE) && content !== undefined) return { value: { kind: 'file' as const, size: state.size ?? content.length, mtimeMs: 0, isLink: false } }
+    if (e.path === (state.at ?? FILE) && content !== undefined) return { value: { kind: state.kind ?? 'file' as const, size: state.size ?? content.length, mtimeMs: 0, isLink: false } }
     // The test runner resolves a relative path against its own folder, so one is known by its end.
     const full = state.there?.find(path => path === e.path || (!e.path.startsWith(`${cwd}/`) && path.startsWith(`${cwd}/`) && e.path.endsWith(path.slice(cwd.length))))
     return full !== undefined
@@ -32,16 +33,24 @@ const setUp = async ($: Engine, on: Parameters<TestBody>[1], state: State, cwd =
   on('tool.call', () => ({ result: state.result }))
   on('prompt.mention', () => ({ type: 'file' as const }))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: cwd }))
   on('tool.register', (_$, e) => ({ value: { tool: e.name } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', (_$, e) => (toasts.push(e.text ?? ''), { value: undefined }))
   const start = () => $.session.start({ cwd, surface: null, isInteractive: true })
-  await start()
+  if (isStarted) await start()
   const read = async (file_path: string) => (await $.tool.call({ tool: 'Read', file_path })).deny
   const bash = async (command: string) => (await $.tool.call({ tool: 'Bash', command })).deny
   const view = async () => (await $.command.run({ command: 'secret-guard', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })).text ?? ''
   return { toasts, reads, start, read, bash, view }
 }
+
+const append = ($: Engine, text: string) => $.session.append({
+  message: { type: 'user', role: 'user', content: [{ type: 'text', text }] },
+  door: 'prompt',
+  origin: { kind: 'user' },
+  uuid: 'row-1',
+} as never)
 
 test('a glob with no slash matches a file name in any folder, one with a slash matches at a folder boundary', () => {
   const matches = (glob: string, path: string) => globRule(glob)!.test(('/' + path).replace(/\/+/g, '/').toLowerCase())
@@ -113,8 +122,6 @@ test('a project pattern hides a value as its tag, blocks sending it and refuses 
   expect(await $.tool.call({ tool: 'Write', file_path: '/w/out.txt', content: `token = ${tag('acme-token')}` }))
     .toHaveProperty('deny', expect.stringContaining('this call would write a hidden-value tag'))
   expect(await bash(`sed -i 's/old/${tag('acme-token')}/' app.cfg`)).toContain('this call would write a hidden-value tag')
-  // The tag of a name nobody defined is plain text, as it was before.
-  expect(await $.tool.call({ tool: 'Write', file_path: '/w/out.txt', content: tag('nope') })).not.toHaveProperty('deny')
   // A result that holds a built-in key too hides both under their own names.
   state.result = `${AWS} ${ACME}`
   expect((await $.tool.call({ tool: 'Read', file_path: '/w/n.txt' })).result).toBe(`${tag('aws-key')} ${tag('acme-token')}`)
@@ -127,12 +134,7 @@ test('a project pattern hides a value as its tag, blocks sending it and refuses 
 
 test('a project pattern hides a value in an appended row, by the door it came in by', async ($, on) => {
   const { view } = await setUp($, on, { file: RULES, result: 'ran' })
-  await $.session.append({
-    message: { type: 'user', role: 'user', content: [{ type: 'text', text: `key ${ACME}` }] },
-    door: 'prompt',
-    origin: { kind: 'user' },
-    uuid: 'row-1',
-  } as never)
+  await append($, `key ${ACME}`)
   expect(await view()).toContain('prompt · acme-token: 1')
 })
 
@@ -203,6 +205,12 @@ test('a file that is not JSON, not an object, over 64 KB or unreadable skips who
   await start()
   expect(toasts).toHaveLength(3)
   expect(await read('/w/deploy/prod.sec')).toContain('is a credential file')
+  // A folder of that name is not read.
+  state.kind = 'dir'
+  reads.length = 0
+  await start()
+  expect(toasts.at(-1)).toBe('.claude/secret-guard.json skipped: file (could not be read)')
+  expect(reads).toEqual([])
 })
 
 test('at most 50 files and 20 patterns are used, and the rest are named in the toast', async ($, on) => {
@@ -323,11 +331,14 @@ test('a quoted file name is held to the project globs, under a cd too, and text 
   for (const command of ['cat "deploy/my key.pem"', "cat 'deploy/my key.pem'", 'cat deploy/my\\ key.pem', 'cat "/w/conf/my dir/a.pem"', 'wc -l <"deploy/my key.pem"', 'cat "deploy"/"my key.pem"',
     'cd deploy && cat "prod.pem"', 'cd deploy && cat "my key.pem"', 'cd deploy && cat my\\ key.pem', 'cd deploy && cat p"rod".pem', 'cd ~/.aws && cat "credentials"',
     'cd deploy && grep -n "" "prod.pem"', 'cd deploy && grep "prod.pem" "prod.pem"', 'cd deploy && grep -e "x" "prod.pem"', 'cd deploy && grep "prod.pem" -f x "prod.pem"',
-    'cd deploy && rg -g "prod.pem" .', 'cd deploy && cp "my key.pem" /tmp/x', 'cd deploy && find . -name "prod.pem" -exec cat {} +', 'cd deploy && find . -name "prod.pem" | xargs cat'])
+    'cd deploy && rg -g "prod.pem" .', 'cd deploy && cp "my key.pem" /tmp/x', 'cd deploy && find . -name "prod.pem" -exec cat {} +', 'cd deploy && find . -name "prod.pem" | xargs cat',
+    'cd deploy && cp "my key.pem" ""',
+    // A searched word that is also a file there is refused as well: telling them apart would take each search tool's options.
+    'cd deploy && grep -n "prod.pem" README.md', 'cd deploy && git grep "prod.pem"'])
     expect({ command, deny: await bash(command) }).toEqual({ command, deny: expect.stringContaining('is a credential file') })
   for (const command of ['git commit -m "deploy/ docs: rename my key.pem"', 'cd deploy && git commit -m "prod.pem"', 'gh pr create --title "prod.pem" --body "deploy/ keys and a.pem"',
-    'grep -rn "deploy/ holds every key.pem" docs', 'python3 -c "print(1) # deploy/ and then x.pem"', 'cd deploy && grep -n "prod.pem" README.md', 'cd deploy && grep -rne "prod.pem" .',
-    'cd deploy && rg -e "prod.pem" docs', 'cd deploy && git grep "prod.pem"', 'cd deploy && find . -name "prod.pem"', 'cd deploy && ls "prod.pem"', 'cd deploy && echo "prod.pem"',
+    'grep -rn "deploy/ holds every key.pem" docs', 'python3 -c "print(1) # deploy/ and then x.pem"', 'cd docs && grep -n "prod.pem" README.md',
+    'cd deploy && find . -name "prod.pem"', 'cd deploy && ls "prod.pem"', 'cd deploy && echo "prod.pem"',
     'cd deploy && cat "missing.pem"', 'cd deploy && cat "notes.txt"', 'cd deploy && cp notes.txt "prod.pem"', 'cd docs && cat "prod.pem"'])
     expect({ command, deny: await bash(command) }).toEqual({ command, deny: undefined })
 })
@@ -348,6 +359,10 @@ test('a session in a subfolder uses the file nearest on the way up to the reposi
   await start()
   expect(await read('/w/deploy/prod.sec')).toBeUndefined()
   state.at = '/w/packages/api/.claude/secret-guard.json'
+  await start()
+  expect(await read('/w/packages/api/certs/a.pem')).toContain('is a credential file')
+  // With a file in both folders the nearer one counts.
+  state.there = ['/w/.git', '/w/.claude/secret-guard.json']
   await start()
   expect(await read('/w/packages/api/certs/a.pem')).toContain('is a credential file')
 })
@@ -396,4 +411,76 @@ test('a file saved with a byte order mark loads, and an accent matches in either
   state.file = { files: [`${decomposed}/*.pem`] }
   await start()
   for (const folder of [composed, decomposed]) expect(await read(`/w/${folder}/a.pem`)).toContain('is a credential file')
+})
+
+test('a row or a call that comes in before the session starts again is held to the project rules', async ($, on) => {
+  const state: State = { file: RULES, result: ACME }
+  const { view } = await setUp($, on, state, '/w', false)
+  await append($, ACME)
+  expect(await view()).toContain('prompt · acme-token: 1')
+  expect(await view()).toContain('Project rules: 3 files, 1 pattern')
+})
+
+test('a call that comes in before the session starts again is refused by a project glob', async ($, on) => {
+  const { read, reads } = await setUp($, on, { file: RULES, result: 'ran' }, '/w', false)
+  expect(await read('/w/deploy/prod.sec')).toContain('is a credential file')
+  expect(await read('/w/notes.txt')).toBeUndefined()
+  expect(reads).toEqual([FILE])
+})
+
+test('a mention that comes in before the session starts again is refused by a project glob', async ($, on) => {
+  await setUp($, on, { file: RULES, result: 'ran' }, '/w', false)
+  expect(await $.prompt.mention({ mention: 'prod.sec', path: '/w/deploy/prod.sec' })).toHaveProperty('deny')
+})
+
+test('quoted words come whole, an empty one too, so a source stays a source', () => {
+  expect(pathWords('cp "my key.pem" "" b ""', true)).toEqual(['cp', 'my key.pem', '', 'b', ''])
+})
+
+test('a tag of a project rule that is gone is still not written into a file', async ($, on) => {
+  const { read, bash } = await setUp($, on, { result: 'ran' })
+  expect(await bash(`sed -i 's/old/${tag('acme-token')}/' app.cfg`)).toContain('this call would write a hidden-value tag')
+  expect(await $.tool.call({ tool: 'Write', file_path: '/w/out.txt', content: tag('acme-token') })).toHaveProperty('deny')
+  // Text about the tag's form is no tag.
+  for (const text of [tag('<rule>'), tag('the check failed, so this text was withheld'), tag('')])
+    expect(await $.tool.call({ tool: 'Write', file_path: '/w/out.txt', content: text })).not.toHaveProperty('deny')
+  expect(await read('/w/notes.txt')).toBeUndefined()
+})
+
+// Fifty slow globs, for which a path of this length takes about four of the ten million steps a call may use.
+const SLOW = { files: Array.from({ length: 50 }, (_, at) => `*${'a'.repeat(60)}b${at}`) }
+const long = (letter: string, length = 1300) => `/w/${letter}${'a'.repeat(length)}`
+const TOO_MUCH = expect.stringContaining('take too long to check for this call')
+
+test('the files of one call count against one bound', async ($, on) => {
+  await setUp($, on, { file: SLOW, result: 'ran' })
+  const send = async (files: string[]) => (await $.tool.call({ tool: 'SendUserFile', files } as never)).deny
+  expect(await send([long('x'), long('y')])).toBeUndefined()
+  expect(await send([long('x'), long('y'), long('z')])).toEqual(TOO_MUCH)
+})
+
+test('where a link leads counts against the same bound', async ($, on) => {
+  const files = [long('x'), long('y')]
+  await setUp($, on, { file: SLOW, there: files, result: 'ran' })
+  expect((await $.tool.call({ tool: 'SendUserFile', files } as never)).deny).toEqual(TOO_MUCH)
+})
+
+test('the name check and the file check of a command count against one bound', async ($, on) => {
+  const { bash } = await setUp($, on, { file: SLOW, result: 'ran' })
+  // A word is matched once by name and twice as the shell would expand it. The last two alone would pass.
+  expect(await bash(`cat ${long('x')}`)).toEqual(TOO_MUCH)
+  expect(await bash(`cat ${long('x', 900)}`)).toBeUndefined()
+})
+
+test('splitting a path and every row of a match count as steps, and a wrong file name ends a match early', () => {
+  const steps = (glob: string, path: string) => {
+    const budget = matchBudget()
+    globRule(glob)!.test(path, budget)
+    return MATCH_STEPS - budget.left
+  }
+  const deep = 'a/'.repeat(5000)
+  expect(steps('*.pem', `/${deep}x`)).toBeGreaterThan(10_000)
+  expect(steps('k.pem', `/${deep}k.pem`)).toBeGreaterThan(20_000)
+  const wide = `/${('a'.repeat(200) + '/').repeat(50)}y`
+  expect(steps('*a*a*b/x', wide)).toBeLessThan(wide.length + 10)
 })

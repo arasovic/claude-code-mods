@@ -257,15 +257,13 @@ const BUILT_IN_RULES: ReadonlySet<string> = new Set([...SECRET_RULES.map(([rule]
 let project: ProjectRules | undefined
 let activePaths: readonly PathRule[] = SENSITIVE_PATHS
 let activeSpacedPaths: readonly PathRule[] = SPACED_PATHS
-// The tag of a hidden value. Rule names hold only a-z, 0-9 and a dash.
-const tagPattern = (names: Iterable<string>) => new RegExp(`\\[secret-guard${': '}(${[...names].join('|')})\\]`)
-let emittedTag = tagPattern(BUILT_IN_RULES)
+// The tag of a hidden value, by any rule name: a resumed session can hold tags of a project rule that is gone.
+const EMITTED_TAG = /\[secret-guard: [a-z0-9][a-z0-9-]{0,39}\]/
 
 const useProjectRules = (rules: ProjectRules | undefined) => {
   project = rules
   activePaths = [...SENSITIVE_PATHS, ...(rules?.paths ?? [])]
   activeSpacedPaths = [...SPACED_PATHS, ...(rules?.spacedPaths ?? [])]
-  emittedTag = tagPattern([...BUILT_IN_RULES, ...(rules?.patterns ?? []).map(([name]) => name)])
 }
 
 export const sensitivePath = (path: string, home: string, rules = activePaths, budget = matchBudget()): boolean => {
@@ -304,10 +302,10 @@ const SECRET_COMMANDS: readonly RegExp[] = [
   // Global options can come before the subcommand (`bw --session x get …`). A session key opens the whole vault, so the
   // commands that print one count too.
   /^bw\b(?=.*\s(get|export|receive|unlock)\b|.*\slist\s+items\b)/,
-  // Upper case and an underscore, since `echo "$PASS passed"`, $PWD and $AUTHOR are no secrets.
-  /^(echo|printf|print)\b.*\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b|<<<\s*["']?\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b/,
   /^op\b(?=.*\s(read|inject|signin)\b|.*\sdocument\s+get\b|.*\sitems?\s+get\b.*\s--(reveal|otp|format)\b)/,
   new RegExp(String.raw`^(echo|printf|print)\b.*\$\{?${SECRET_NAME}|<<<\s*["']?\$\{?${SECRET_NAME}`, 'i'),
+  // Upper case and an underscore, since `echo "$PASS passed"`, $PWD and $AUTHOR are no secrets.
+  /^(echo|printf|print)\b.*\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b|<<<\s*["']?\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b/,
 ]
 
 // `env` with no command prints the environment, whatever options or assignments come with it.
@@ -436,7 +434,7 @@ const filePaths = (tool: string, args: Record<string, unknown>): string[] => {
 // shown, and an old_string holding a tag cannot match the file anyway, so checking every other field costs nothing.
 export const writesPlaceholder = (tool: string, args: Record<string, unknown>) =>
   (LOCAL_WRITES.has(tool) || SHELL_TOOLS.has(tool) || tool.startsWith('mcp__')) &&
-  emittedTag.test(JSON.stringify(SHELL_TOOLS.has(tool) ? { ...args, description: undefined } : args))
+  EMITTED_TAG.test(JSON.stringify(SHELL_TOOLS.has(tool) ? { ...args, description: undefined } : args))
 
 const strings = (value: unknown): string[] =>
   typeof value === 'string' ? [value] : value !== null && typeof value === 'object' ? Object.values(value).flatMap(strings) : []
@@ -452,9 +450,9 @@ const sendsSecret = (args: Record<string, unknown>) =>
 
 const READ_HINT = `Do not try another way to read it. To learn whether a .env-style file sets a variable, call ${ENV_CHECK_TOOL} (load it with ToolSearch first), which never shows the value. Otherwise use a template such as .env.example, or ask the user to run the step and share only what is safe.`
 const SEND_HINT = 'Take the secret out of the call. If the step needs it, ask the user to run it themselves.'
-const OLD_HINT = 'The file holds the real value there, so the text cannot match. Use an old_string that leaves out the hidden value, such as the lines before or after it.'
 const FAILED_HINT = 'Do not retry it the same way. Tell the user, who can run the step themselves.'
 const RAN_HINT = 'Do not run it again. Check its effect another way, or tell the user it may have run.'
+const OLD_HINT = 'The file holds the real value there, so the text cannot match. Use an old_string that leaves out the hidden value, such as the lines before or after it.'
 const WRITE_HINT = 'That would replace the real value with the tag. Change only what you need and leave hidden values untouched, or ask the user to make the change.'
 
 // Module state starts over on reload; the counts are this load's.
@@ -472,9 +470,9 @@ const BLOCKED = {
   commandFile: 'credential file in a command',
   tooMany: 'too many file checks',
   tooMuch: 'too much glob matching',
-  oldTag: 'hidden-value tag in old_string',
   send: 'would send a secret',
   tag: 'would write a hidden-value tag',
+  oldTag: 'hidden-value tag in old_string',
   failedBefore: 'check failed before the call',
   failedAfter: 'check failed after the call started',
   mention: 'credential file mention',
@@ -551,6 +549,16 @@ const loadProject = async ($: EngineInterface, cwd: string) => {
   } catch { /* the view lists them too */ }
 }
 
+// Rows and calls can come in before session.start has run, as when Claude Code replaces the hooks process, so every check waits
+// for the rules. Without them the built-in rules still apply.
+let loading: Promise<void> | undefined
+const load = async ($: EngineInterface, cwd?: string) => {
+  try {
+    home = (await $.env.get('HOME')) ?? ''
+    await loadProject($, cwd ?? (await $.session.cwd()))
+  } catch { /* the built-in rules are on */ }
+}
+
 // A link named like any file can lead to a credential file.
 const leadsToCredentialFile = async ($: EngineInterface, path: string, budget = matchBudget()) => {
   const real = (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
@@ -558,17 +566,6 @@ const leadsToCredentialFile = async ($: EngineInterface, path: string, budget = 
 }
 
 const joinPath = (dir: string, path: string) => path.startsWith('/') || dir === '.' ? path : `${dir.replace(/\/$/, '')}/${path}`
-
-// The pattern of a grep-like command: the word after `-e` (`-rne` too, but not `-fe`, where `e` is a file), or the first that is
-// not an option. Undefined when an option may bring a file name first (`-f`, `rg -g`), so that every word is then checked.
-const searchPattern = (head: string) => {
-  const args = /^(?:git\s+grep|[ef]?grep|rg|ag|ack)\s+(.*)$/s.exec(head)?.[1]
-  if (args === undefined) return undefined
-  const words = pathWords(args, true)
-  return words.some(word => /^(?:-[a-zA-Z]*[efg]|--(?:regexp|file|i?glob|include)$)/.test(word))
-    ? words.find((_, at) => /^-[acEFhHiIlLnoPqrRsvwx]*e$/.test(words[at - 1] ?? ''))
-    : words.find(word => !word.startsWith('-'))
-}
 
 // The words that a command reads, as paths: home spelled out, under a plain `cd` before them. A word with `$` or a backtick is
 // left out, an option too, and so is all that echo and printf get, since they open nothing. A quoted word comes whole. A name that
@@ -592,11 +589,9 @@ const fileWords = (command: string) => {
       else if (unquoted.has(word) && !word.startsWith('-') && !/[$`]/.test(path)) words.push({ word, path: joinPath(dir, path), isQuoted: false })
     }
     if (/^find\b/.test(head) && !passesOutput && !/\s-(?:exec|ok)/.test(head)) continue
-    let pattern = searchPattern(head)
     for (const word of readWords(seg, head, text, passesOutput, true) ?? []) {
       const path = withHome(word, home)
-      if (word === pattern) pattern = undefined
-      else if (word !== '' && !unquoted.has(word) && !word.startsWith('-') && !/[$`]/.test(path)) words.push({ word, path: joinPath(dir, path), isQuoted: true })
+      if (word !== '' && !unquoted.has(word) && !word.startsWith('-') && !/[$`]/.test(path)) words.push({ word, path: joinPath(dir, path), isQuoted: true })
     }
   }
   return words
@@ -687,9 +682,8 @@ const fileReason = async ($: EngineInterface, command: string, budget: Budget): 
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
-    home = (await $.env.get('HOME')) ?? ''
+    await (loading = load($, e.cwd))
     tally.scrubOff = (await $.env.get('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB')) !== '1'
-    await loadProject($, e.cwd)
     show($)
     // The status and the tool matter more than the command: a refused registration must not stop them.
     try { await $.command.register(commandSpec) } catch { /* the status line still shows the counts */ }
@@ -698,6 +692,7 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
+    await (loading ??= load($))
     const args = e as Record<string, unknown>
     const deny = (category: string, reason: string, hint = READ_HINT) => {
       tally.blocked++
@@ -757,6 +752,7 @@ export const register: Register = (on, options) => {
 
   // A file added with `@` raises no tool.call. Its deny reason reaches only the debug log, so a toast tells the user.
   on('prompt.mention', async ($, e, next) => {
+    await (loading ??= load($))
     if (!sensitivePath(e.path, home) && !(await leadsToCredentialFile($, e.path))) return next(e)
     tally.blocked++
     record('blocked', '@ mention', BLOCKED.mention)
@@ -775,7 +771,8 @@ export const register: Register = (on, options) => {
   const doors: { door?: readonly SessionAppendDoor[] } = options.skipBypassedRows === true
     ? { door: ['prompt', 'command', 'response', 'tool-result', 'delivery', 'note', 'notice', 'queue'] }
     : {}
-  on('session.append', doors, ($, e, next) => {
+  on('session.append', doors, async ($, e, next) => {
+    await (loading ??= load($))
     const found: string[] = []
     const content = scrubDeep(e.message.content, found)
     if (found.length === 0) return next(e)
