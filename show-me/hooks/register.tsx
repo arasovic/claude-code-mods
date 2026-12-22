@@ -6,8 +6,13 @@ import type { Diagram } from '../types'
 const PANE = 'show-me'
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 // A diagram can name a URL, in an image node for one, and the browser would fetch it. With the rule it finds no host, localhost and plain IP addresses included.
-// WebRTC sends to an address without that lookup, so its own flag stops it. The --force-webrtc-ip-handling-policy spelling does nothing here.
-const NO_NETWORK = ['--host-resolver-rules=MAP * ~NOTFOUND', '--webrtc-ip-handling-policy=disable_non_proxied_udp']
+// WebRTC sends to an address without that lookup, so a flag of its own stops it. Chrome 159 reads only the first spelling,
+// and puppeteer's own browser (HeadlessChrome 157) only the second.
+const NO_NETWORK = [
+  '--host-resolver-rules=MAP * ~NOTFOUND',
+  '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+]
 const ASK = 'Answer with one or more mermaid diagrams in ```mermaid fences (prefer flowchart LR), each followed by a short explanation.'
 
 const diagrams = atom({ plugin: 'show-me', key: 'diagrams' } as const, [] as Diagram[])

@@ -22,6 +22,10 @@ for (const hasChrome of [true, false])
 
     const mmdc = runs.find(command => command[0] === 'mmdc')!
     const config = JSON.parse(written.get(mmdc[mmdc.indexOf('-p') + 1]!)!)
-    expect(config.args).toEqual(['--host-resolver-rules=MAP * ~NOTFOUND', '--webrtc-ip-handling-policy=disable_non_proxied_udp'])
+    expect(config.args).toEqual([
+      '--host-resolver-rules=MAP * ~NOTFOUND',
+      '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    ])
     expect(config.executablePath).toBe(hasChrome ? CHROME : undefined)
   })
