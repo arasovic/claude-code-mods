@@ -41,7 +41,7 @@ The receipt is part of the report, so you see it too, wherever the Agent result 
 
 - `ok` means Claude Code saw no error from the call. It does not say what the command printed or whether it did what the report claims.
 - Only subagents are recorded. Calls on the main thread are not.
-- When a subagent starts an agent of its own, that agent's receipt goes to the subagent alone. Its calls are not in the receipt you see. A line at the end says so when the receipt counts an `Agent` call.
+- When a subagent starts an agent of its own, that agent's receipt goes to the subagent alone. Its calls are not in the receipt you see. A line at the end says so when the receipt counts an `Agent` or a `Skill` call.
 - Only the first line of a command shows, and `(no command)` when the call had none. A script that runs other programs counts as one command.
 - Commands show in the order they finished. Commands the agent ran at the same time can finish in another order than they started.
 - A call that another mod refuses or answers may be missing, depending on which mod runs first.
