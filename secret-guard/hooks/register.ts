@@ -41,6 +41,8 @@ const SHOWN_BY = String.raw`(?<shownBy>(?:(?:[^\s:"'{=]+:){1,4}|[^\s:"'{=][^\n:"
 // The rest of a value after its first character. #, $ and < start a comment, a $reference and a <placeholder> only at the front, but
 // a `${…}` part ends the value, and so does a closing tag (`</event>`).
 const REST = String.raw`(?:[^\s"'<$]|<(?!\/)|\$(?![{(]))`
+// A quoted word with a colon after it, on the line below a name, is the next key of a YAML map.
+const KEY_AHEAD = String.raw`["'][^"'\n]*["'][ \t]*:`
 // These names say where a secret is: POSTGRES_PASSWORD_FILE, AWS_SECRET_NAME.
 const NOT_A_PLACE = String.raw`(?!\w*_(?:FILE|PATH|NAME)\b)`
 
@@ -50,16 +52,17 @@ const NOT_A_PLACE = String.raw`(?!\w*_(?:FILE|PATH|NAME)\b)`
 // Passwords are often short, so they hide from 8 characters and other secrets from 12. An opening tag may come first: the first
 // line a Monitor watch reports reaches the model as `<event>DB_PASSWORD=…`.
 // A dash before the name is a list item, the usual form in a compose file (`- DB_PASSWORD=…`). ENV and ARG are a Dockerfile's.
+// Only a quoted value may stand on a later line, as a formatter writes it.
 const envLine = (name: string, min: number) =>
-  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[^\S\r\n]*|${SHOWN_BY})(?<item>-[ \t]+)?["']?(?:(?:export|ENV|ARG)[ \t]+)?${NOT_A_PLACE}(?:${name})[ \t]*=[ \t]*["']?)(?<value>[^\s"'#$<]${REST}{${min - 1},})`, 'gm')
+  new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[^\S\r\n]*|${SHOWN_BY})(?<item>-[ \t]+)?["']?(?:(?:export|ENV|ARG)[ \t]+)?${NOT_A_PLACE}(?:${name})[ \t]*=(?:[ \t]*["']?|\s*(?!${KEY_AHEAD})["']))(?<value>[^\s"'#$<]${REST}{${min - 1},})`, 'gm')
 // Kubernetes: `- name: DB_PASSWORD` with its `value:` on the next line. `{{ … }}` is a template's reference.
 const nameAndValue = (name: string, min: number) =>
   new RegExp(String.raw`(?<head>\bname:[ \t]+["']?${NOT_A_PLACE}(?:${name})["']?[ \t]*\r?\n(?:[ \t]*|${SHOWN_BY})value:[ \t]+["']?)(?<value>[^\s"'#$<{]${REST}{${min - 1},})`, 'g')
-// code, JSON: a quoted literal assigned to a secret-shaped name. A formatter may put the literal on the next line, but a quoted word
-// with a colon after it there is the next key of a YAML map. A `{name}` part means a template. The name is searched from the
-// start of its word only: from every place in it, a long `w-w-w-…` would take quadratic time.
+// code, JSON: a quoted literal assigned to a secret-shaped name. A formatter may put the literal on the next line. A `{name}`
+// part means a template. The name is searched from the start of its word only: from every place in it, a long `w-w-w-…` would
+// take quadratic time.
 const quotedLiteral = (name: string, min: number) =>
-  new RegExp(String.raw`(?<head>(?<![\w.-])[\w.-]*(?:${name})["']?\s*[:=](?:[ \t]*|\s*(?!["'][^"'\n]*["'][ \t]*:))(["']))(?<value>[^"'\s$<{](?:[^"'\s<{]|<(?!\/)|\{(?![^"'\s{}]*\})){${min - 1},})(?=\2)`, 'gi')
+  new RegExp(String.raw`(?<head>(?<![\w.-])[\w.-]*(?:${name})["']?\s*[:=](?:[ \t]*|\s*(?!${KEY_AHEAD}))(["']))(?<value>[^"'\s$<{](?:[^"'\s<{]|<(?!\/)|\{(?![^"'\s{}]*\})){${min - 1},})(?=\2)`, 'gi')
 
 // Only the value is hidden; the name stays so the model knows the key exists.
 // The look-ahead finds the word once, so a long `TOKENTOKEN…` is not read again from each of them.
@@ -80,13 +83,13 @@ const ASSIGNMENTS = [
   new RegExp(String.raw`^(?<head>(?:<[\w-]+>)?(?:[ \t]*|${SHOWN_BY})(?:-[ \t]+)?(?:\/\/\S{1,200}:)?[\w.-]*(?:${LITERAL_KEYS}|${LITERAL_PASSWORDS})[ \t]*(?::[ \t]+|=(?![=>])[ \t]*))(?<value>(?=\S*\d)(?![A-Za-z_]\w*(?:\.\w+)+[ \t\r]*$|(?:(?:big)?u?int|float)\d+(?:clamped)?array\b)[^\s(,;{[\]$<#"'](?:[^\s(,;{[\]<"']|<(?!\/)){7,})(?=(?:<\/[\w-]+>)?[ \t\r]*$)`, 'gim'),
   // the password in a connection URL: redis://:pass@host, postgres://user:pass@host; it runs to the last @
   /(?<head>(?<![\w+.-])[\w+.-]*:\/\/[^\s:/@]*:)(?<value>[^\s/$<{[][^\s/]{7,})(?=@)/gi,
-  // the password in a connection string: `Server=db;Password=…;`. A digit, and neither a dotted name nor a call, as in minified code
-  /(?<head>(?:;[ \t]*(?:password|pwd)=|(?<![\w.$=-])(?:password|pwd)=(?=[^\s;"']{8,200};)))(?<value>(?=[^\s;"']{0,200}\d)(?!\w+(?:\.\w+)+[;"'\s]|[\w.]+\()[^\s;"'#$<{][^\s;"']{7,})/gi,
+  // the password in a connection string: `Server=db;Password=…;`. A digit, and neither a path, a pattern, a dotted name nor a call
+  /(?<head>(?:;[ \t]*(?:password|pwd)=|(?<![\w.$=-])(?:password|pwd)=(?=[^\s;"']{8,200};)))(?<value>(?=[^\s;"']{0,200}\d)(?!\w+(?:\.\w+)+[;"'\s]|[\w.]+\()[^\s;"'#$<{/~.[][^\s;"']{7,})/gi,
   // a HAR header or cookie value
   /(?<head>"name"\s*:\s*"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)"\s*,\s*"value"\s*:\s*")(?<value>(?:[^"\\]|\\.){8,})(?=")/gi,
   // an Authorization header's credential, quoted or escaped in code and JSON; `Bearer YOUR_TOKEN` has no digit, so it
-  // stays, and "basic" or "bearer" in prose has no header name
-  /(?<head>\bauthorization[\\"'\x60]*\s*[:=]\s*[\\"'\x60]*(?:bearer|basic)[ \t]+)(?<value>(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[A-Za-z])[\w.~+/=-]{20,})/gi,
+  // stays, and "basic" or "bearer" in prose has no header name. A folded header goes on in an indented line.
+  /(?<head>\bauthorization[\\"'\x60]*\s*[:=]\s*[\\"'\x60]*(?:bearer|basic)(?:[ \t]+|[ \t]*\r?\n[ \t]+))(?<value>(?=[\w.~+/=-]*\d)(?=[\w.~+/=-]*[A-Za-z])[\w.~+/=-]{20,})/gi,
   // a credential in a URL query; the search for a digit is bounded, because `?token=?token=…` starts one at every name
   /(?<head>[?&](?:access_token|refresh_token|id_token|token|api_?key|client_secret|sig|signature|x-amz-signature|x-amz-security-token)=)(?<value>(?=[^\s&#"'<>$]{0,500}\d)[^\s&#"'<>$]{12,})/gi,
 ]
@@ -123,8 +126,9 @@ const scrubKeys = (text: string, rules: string[]) => {
 }
 
 // The end of a private key whose start is not in the text, as in a Read from the middle of the file: from its END line upward, every
-// line that ends in base64, behind what a listing puts before it. Only the last two may be short (a rest and PGP's checksum).
-const KEY_END = /-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----/g
+// line that ends in base64, behind what a listing puts before it. Only the last two may be short (a rest and PGP's checksum). One END
+// counts per line, since each looks back to the start of its line.
+const KEY_END = /(-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----)[^\n]*/g
 const KEY_LINE = /^(?:.{0,300}[:-]\d+[:-]|\S{0,300}:|[ \t]*\d+(?:[ \t]| *[│→])|[<>+-])?[ \t"']*([A-Za-z0-9+/=]+)[ \t"',\\nr\r]*$/
 const keyTails = (text: string): Span[] => [...text.matchAll(KEY_END)].flatMap(end => {
   let start = -1
@@ -136,7 +140,7 @@ const keyTails = (text: string): Span[] => [...text.matchAll(KEY_END)].flatMap(e
     if (run.length >= 40) start = from + text.slice(from, lineStart - 1).lastIndexOf(run)
     lineStart = from
   }
-  return start < 0 ? [] : [span(start, end.index + end[0].length - start, 'private-key')]
+  return start < 0 ? [] : [span(start, end.index + end[1]!.length - start, 'private-key')]
 })
 
 type Span = { start: number; end: number; rule?: string }
@@ -277,6 +281,7 @@ export const sensitivePath = (path: string, home: string, rules = activePaths, b
 }
 
 const SECRET_NAME = String.raw`[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL)`
+const KNOWN_NAME = String.raw`(?:(?:DB|DATABASE|SMTP|MAIL|ADMIN)_PASS|MYSQL_PWD|REDISCLI_AUTH)\b`
 // Options between a program and its subcommand, each with a value or without one: `kubectl -n prod get secret`. Only options, so that
 // `git commit -m "… credential fill"` runs.
 const OPTIONS = String.raw`(?:\s+-\S*(?:\s+(?:"[^"]*"|'[^']*'|[^\s"'-]\S*))?)*\s+`
@@ -290,8 +295,8 @@ const SECRET_COMMANDS: readonly RegExp[] = [
   /^ansible-vault (view|decrypt)\b/,
   // pass prints an entry by default; listing, managing and copying to the clipboard do not.
   /^pass(?=\s+\S)(?!\s+(ls|list|find|search|insert|add|rm|remove|delete|mv|rename|cp|copy|git|init|help|version|edit|--help|--version)(\s|$))(?!.*\s(-c\d*|--clip(=\d+)?)(\s|$))/,
-  after('gcloud', String.raw`secrets versions access\b|auth (?:application-default )?print-(?:access|identity)-token\b`), /^az keyvault secret (show|download)\b/,
-  /^security (find-generic-password|find-internet-password|dump-keychain)\b/,
+  after('gcloud', String.raw`secrets versions access\b|auth (?:application-default )?print-(?:access|identity)-token\b`), after('az', String.raw`keyvault secret (?:show|download)\b`),
+  after('security', String.raw`(?:find-generic-password|find-internet-password|dump-keychain)\b`),
   /^gh auth (token|status .*(-t|--show-token))\b/,
   after('aws', String.raw`configure (?:get|export-credentials)|sts get-session-token|secretsmanager get-secret-value|ssm get-parameters?\b.*--with-decryption`),
   /^az account get-access-token\b/,
@@ -304,8 +309,8 @@ const SECRET_COMMANDS: readonly RegExp[] = [
   /^bw\b(?=.*\s(get|export|receive|unlock)\b|.*\slist\s+items\b)/,
   /^op\b(?=.*\s(read|inject|signin)\b|.*\sdocument\s+get\b|.*\sitems?\s+get\b.*\s--(reveal|otp|format)\b)/,
   new RegExp(String.raw`^(echo|printf|print)\b.*\$\{?${SECRET_NAME}|<<<\s*["']?\$\{?${SECRET_NAME}`, 'i'),
-  // Upper case and an underscore, since `echo "$PASS passed"`, $PWD and $AUTHOR are no secrets.
-  /^(echo|printf|print)\b.*\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b|<<<\s*["']?\$\{?[A-Z0-9_]*_(PASS|AUTH|PWD)\b/,
+  // Names known to hold a secret, since `echo "$TESTS_PASS passed"`, $ORIG_PWD and $USE_AUTH hold none.
+  new RegExp(String.raw`^(echo|printf|print)\b.*\$\{?${KNOWN_NAME}|<<<\s*["']?\$\{?${KNOWN_NAME}`),
 ]
 
 // `env` with no command prints the environment, whatever options or assignments come with it.
@@ -539,8 +544,9 @@ function show($: EngineInterface) {
 // Reads the project's file. A file that cannot be used leaves the built-in rules on, and one toast says what was skipped,
 // by key name, never by the text of an entry.
 const TOAST_SHOWN = 5
-const loadProject = async ($: EngineInterface, cwd: string) => {
+const loadProject = async ($: EngineInterface, cwd: string, isLatest: () => boolean) => {
   const rules = await loadProjectRules($, cwd, home, BUILT_IN_RULES).catch(() => undefined)
+  if (!isLatest()) return
   useProjectRules(rules)
   if (!rules || rules.skipped.length === 0) return
   const more = rules.skipped.length - TOAST_SHOWN
@@ -550,14 +556,20 @@ const loadProject = async ($: EngineInterface, cwd: string) => {
 }
 
 // Rows and calls can come in before session.start has run, as when Claude Code replaces the hooks process, so every check waits
-// for the rules. Without them the built-in rules still apply.
+// for the rules, but not longer than this. Without them the built-in rules hold, and rules that come late still take effect. Of two
+// loads the one that started last wins.
+const LOAD_WAIT_MS = 3000
 let loading: Promise<void> | undefined
-const load = async ($: EngineInterface, cwd?: string) => {
-  try {
+let loads = 0
+const load = ($: EngineInterface, cwd?: string) => new Promise<void>(resolve => {
+  const id = ++loads
+  const timer = $.clock.after(LOAD_WAIT_MS, resolve)
+  const read = async () => {
     home = (await $.env.get('HOME')) ?? ''
-    await loadProject($, cwd ?? (await $.session.cwd()))
-  } catch { /* the built-in rules are on */ }
-}
+    await loadProject($, cwd ?? (await $.session.cwd()), () => id === loads)
+  }
+  void read().catch(() => { /* the built-in rules are on */ }).then(() => (timer.cancel(), resolve()))
+})
 
 // A link named like any file can lead to a credential file.
 const leadsToCredentialFile = async ($: EngineInterface, path: string, budget = matchBudget()) => {
