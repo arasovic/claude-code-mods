@@ -24,6 +24,7 @@ The receipt is part of the report, so you see it too, wherever the Agent result 
 - A command shows as it ran. When a settings hook rewrites it, the receipt shows the rewritten command.
 - Each command has one of these marks:
   - `ok`: it ended with no error.
+  - `ok, but its output reports failed tests`, or `reports a failure` for a build, a type check or a linter: the command ended with no error, but Claude Code read a failure in what it printed. This happens when the exit code is another program's, as in `npm test || true` or `npm test | tail`.
   - `failed`: it ran and ended with an error. A command that was stopped counts here too.
   - `started in the background`: it still ran when the call returned. Its outcome is not recorded. A command that runs past its timeout moves to the background and gets this mark. With background tasks turned off, it is stopped and counts as failed.
   - `ran (result withheld)`: it ran, and then another mod kept its result from the agent.
@@ -39,7 +40,8 @@ The receipt is part of the report, so you see it too, wherever the Agent result 
 
 ## Limits
 
-- `ok` means Claude Code saw no error from the call. It does not say what the command printed or whether it did what the report claims.
+- `ok` means Claude Code saw no error from the call. It does not say whether the command did what the report claims.
+- A hidden failure gets its mark only when the printed text shows it. When `| head` or `| tail` cuts the test summary off, or the output goes to a file, the command stays `ok`. The mark also needs a field that Claude Code keeps for its own use. If an update removes the field, these commands show as `ok` again.
 - Only subagents are recorded. Calls on the main thread are not.
 - When a subagent starts an agent of its own, that agent's receipt goes to the subagent alone. Its calls are not in the receipt you see. A line at the end says so when the receipt counts an `Agent` or a `Skill` call.
 - Only the first line of a command shows, and `(no command)` when the call had none. A script that runs other programs counts as one command.
