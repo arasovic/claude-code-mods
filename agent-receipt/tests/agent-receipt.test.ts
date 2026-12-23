@@ -437,6 +437,30 @@ test('a command left in the background has no outcome', async ($, on) => {
   )
 })
 
+test('a command whose output reports a failure that its exit code hides is not plainly ok', async ($, on) => {
+  const { begin, bash, ask } = host($, on, {
+    results: {
+      'npm test || true': ran({ hiddenRunFailure: 'tests' }),
+      'npx tsc | head': ran({ hiddenRunFailure: 'other' }),
+      // Claude Code leaves the field undefined on every other result.
+      'npm run lint | tail': ran({ hiddenRunFailure: undefined }),
+      'npm test': FAILED,
+    },
+  })
+  await begin('a1')
+  for (const command of ['npm test || true', 'npx tsc | head', 'npm run lint | tail', 'npm test']) await bash('a1', command)
+  expect(await ask('a1')).toBe(
+    lines(
+      HEADER,
+      'Commands: 4 run, 1 failed, 2 ok but with a failure in the output',
+      '- ok, but its output reports failed tests: npm test || true',
+      '- ok, but its output reports a failure: npx tsc | head',
+      '- ok: npm run lint | tail',
+      '- failed: npm test',
+    ),
+  )
+})
+
 test('a key that the cut falls into is masked first', async ($, on) => {
   const key = 'ghp_MadeUpKeyForTests0123456789abcdefghi'
   const { begin, bash, ask } = host($, on)

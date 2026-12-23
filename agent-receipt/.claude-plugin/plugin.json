@@ -1,6 +1,6 @@
 {
   "name": "agent-receipt",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Adds a receipt to each subagent's report, recorded while its tools ran: the commands it ran and which failed, the files it edited, and a count of its other calls",
   "author": { "name": "Mehmet Aras", "url": "https://github.com/arasovic" },
   "repository": "https://github.com/arasovic/claude-code-mods",

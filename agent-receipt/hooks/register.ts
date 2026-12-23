@@ -13,10 +13,13 @@ const EDITS = new Map([
   ['NotebookEdit', 'notebook_path'],
 ])
 
+// 'okTests' and 'okOther': no error, but the output reports failed tests or another failure, as in `npm test | tail`.
 // 'background': still running when the call returned. 'answered': a mod gave the result or the refusal, maybe without running the call.
-type Outcome = 'ok' | 'failed' | 'background' | 'withheld' | 'refused' | 'answered'
+type Outcome = 'ok' | 'okTests' | 'okOther' | 'failed' | 'background' | 'withheld' | 'refused' | 'answered'
 const LABELS: Record<Outcome, string> = {
   ok: 'ok',
+  okTests: 'ok, but its output reports failed tests',
+  okOther: 'ok, but its output reports a failure',
   failed: 'failed',
   background: 'started in the background',
   withheld: 'ran (result withheld)',
@@ -75,7 +78,11 @@ function outcomeOf(ran: ToolCallResult | undefined, r: ToolCallResult): Outcome 
   if (ran.ref === undefined) return 'answered'
   if (ran.isError) return 'failed'
   if (r.deny !== undefined || r.isError) return 'withheld'
-  return (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId !== undefined ? 'background' : 'ok'
+  const result = ran.result as { backgroundTaskId?: string; hiddenRunFailure?: string } | undefined
+  if (result?.backgroundTaskId !== undefined) return 'background'
+  // Claude Code reads this from the printed text. The types mark it as internal: without it the command is 'ok', as before.
+  if (!result?.hiddenRunFailure) return 'ok'
+  return result.hiddenRunFailure === 'tests' ? 'okTests' : 'okOther'
 }
 
 // tool.run fires only for a call that was allowed, with the input that runs: a settings hook may have rewritten the one the agent sent.
@@ -120,9 +127,11 @@ export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: 
   if (run.commands.length) {
     const count = (outcome: Outcome) => run.commands.filter(c => c.outcome === outcome).length
     const [failed, background, withheld, refused, answered] = [count('failed'), count('background'), count('withheld'), count('refused'), count('answered')]
-    const ran = count('ok') + failed
+    const doubtful = count('okTests') + count('okOther')
+    const ran = count('ok') + doubtful + failed
     const counts = [
       ran && `${ran} run, ${failed} failed`,
+      doubtful && `${doubtful} ok but with a failure in the output`,
       background && `${background} started in the background (outcome not recorded)`,
       withheld && `${withheld} ran with the result withheld`,
       refused && `${refused} refused (did not run)`,
