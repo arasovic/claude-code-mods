@@ -245,7 +245,8 @@ export const unquotedWords = (segment: string): Set<string> =>
 
 export const isGlob = (word: string) => /[*?[]/.test(word)
 
-// `{a,b}` gives a word per choice, nested too, as bash does; `{1..3}` and a lone brace stay. Undefined past 64 words.
+// `{a,b}` gives a word per choice, nested too, as bash does; `{1..3}` and a lone brace stay. Undefined past 1024 words, as many as
+// FS_CALLS lets a command look up.
 export const braceWords = (word: string): string[] | undefined => {
   const words: string[] = []
   const expand = (text: string): boolean => {
@@ -263,7 +264,7 @@ export const braceWords = (word: string): string[] | undefined => {
       }
     }
     words.push(text)
-    return words.length <= 64
+    return words.length <= 1024
   }
   return expand(word) ? words : undefined
 }
