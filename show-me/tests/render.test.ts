@@ -9,6 +9,7 @@ for (const hasChrome of [true, false])
     const runs: string[][] = []
     on('turn.complete', (_$, e) => ({ text: e.answer }) as never)
     on('env.get', () => ({ value: '/tmp' }) as never)
+    on('session.surfaces', () => ({ value: ['terminal'] }) as never)
     on('ui.open', () => ({ value: { isPlaced: true } }) as never)
     on('fs.list', () => ({ value: [] }) as never)
     on('fs.exists', (_$, e) => ({ value: hasChrome && e.path === CHROME }) as never)
@@ -28,4 +29,34 @@ for (const hasChrome of [true, false])
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     ])
     expect(config.executablePath).toBe(hasChrome ? CHROME : undefined)
+  })
+
+for (const surfaces of [['desktop'], [], ['terminal', 'desktop']])
+  test(`an answer with a diagram and /show-me open the pane only with a terminal: [${surfaces}]`, async ($, on) => {
+    const clock = mock.clock(on)
+    const calls: string[] = []
+    const asked: string[] = []
+    on('prompt.submit', (_$, e) => (asked.push(e.text), { text: e.text }) as never)
+    on('turn.complete', (_$, e) => ({ text: e.answer }) as never)
+    on('session.surfaces', () => ({ value: surfaces }) as never)
+    on('env.get', () => ({ value: '/tmp' }) as never)
+    on('ui.open', () => (calls.push('open'), { value: { isPlaced: true } }) as never)
+    on('fs.list', () => ({ value: [] }) as never)
+    on('fs.exists', () => ({ value: false }) as never)
+    on('fs.write', () => ({ value: undefined }) as never)
+    on('fs.read', () => ({ deny: 'no file' }) as never)
+    on('process.run', (_$, e) => (calls.push(e.argv[0]!), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never)
+
+    await $.turn.complete({ turnId: 't1', reason: 'answer', answer: '```mermaid\nflowchart LR\n  a --> b\n```\n' } as never)
+    await clock.advance(1)
+    const { text } = await $.command.run({ command: 'show-me', args: '' } as never)
+
+    const isTerminal = surfaces.includes('terminal')
+    expect(calls).toEqual(isTerminal ? ['open', 'mmdc', 'open'] : [])
+    expect(text).toBe(isTerminal ? 'Diagram pane opened.' : 'The diagram pane opens only in a terminal.')
+
+    // The question goes out on every surface: an app may draw the answer's fences itself.
+    await $.command.run({ command: 'show-me', args: 'how' } as never)
+    await clock.advance(1)
+    expect(asked).toHaveLength(1)
   })

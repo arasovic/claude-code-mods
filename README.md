@@ -29,7 +29,7 @@ claude plugin install session-meter@claude-code-mods
 
 ## Panes beside the chat
 
-Panes dock on the right of the session. Open them with `/ctx`, `/changes`, `/timeline` and `/show-me`; from 144 columns, session-meter opens on its own and show-me opens when an answer has a diagram.
+Panes dock on the right of the session. Open them with `/ctx`, `/changes`, `/timeline` and `/show-me`; from 144 columns, session-meter opens on its own and show-me opens in the terminal when an answer has a diagram.
 
 <table>
   <tr>
@@ -60,7 +60,7 @@ Panes dock on the right of the session. Open them with `/ctx`, `/changes`, `/tim
 
 ### [show‑me](show-me/README.md)
 
-**Diagrams as pictures, not as code.** Each mermaid diagram in an answer is drawn in a pane once the turn ends. `/show-me <question>` asks for an answer in diagrams.
+**Diagrams as pictures, not as code.** In the terminal, each mermaid diagram in an answer is drawn in a pane once the turn ends. The desktop app draws them in the answer itself. `/show-me <question>` asks for an answer in diagrams.
 
 <img src="docs/show-me.png" alt="The show-me pane drawing a flowchart from an answer, with keys to step through, open and close">
 

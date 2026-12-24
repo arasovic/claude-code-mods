@@ -1,6 +1,6 @@
 # show-me
 
-A pane that draws the mermaid diagrams of each answer as images.
+A terminal pane that draws the mermaid diagrams of each answer as images.
 
 <img src="../docs/show-me.png" alt="The show-me pane drawing a flowchart from an answer, with keys to step through, open and close" width="780">
 
@@ -24,7 +24,7 @@ If rendering fails, the pane shows the first error line and the diagram's source
 
   Elsewhere, install it normally so puppeteer brings its own browser.
 - A terminal with the kitty graphics protocol, such as Ghostty or kitty. Other terminals show the diagram's title in place of the picture.
-- The Claude desktop app does not need kitty: the pane shows the same picture there. Until the picture is ready, it shows the mermaid source.
+- A terminal session. Elsewhere no pane opens and nothing is rendered; the Claude desktop app draws mermaid in the answer itself. `/show-me <question>` asks for diagrams everywhere.
 
 ## Install
 

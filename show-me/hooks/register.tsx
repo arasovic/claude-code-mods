@@ -106,13 +106,8 @@ const render = async ($: EngineInterface, sources: string[], turnId: string) => 
   )
 }
 
-// Other surfaces have no Image, so the PNG goes inside an Svg, at half its pixels since mmdc draws at scale 2.
-// Undefined while there is no PNG, or past the Svg's 131072-character cap.
-export const svgOf = (d: Diagram, base64: string) => {
-  if (!d.width || !d.height) return undefined
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${d.width / 2}" height="${d.height / 2}" viewBox="0 0 ${d.width} ${d.height}"><image href="data:image/png;base64,${base64}" width="${d.width}" height="${d.height}"/></svg>`
-  return svg.length <= 131072 ? svg : undefined
-}
+// The desktop app draws a mermaid fence in the answer itself, so the mod works only where a terminal shows the session.
+const inTerminal = async ($: EngineInterface) => (await $.session.surfaces()).includes('terminal')
 
 // No focus: a focused pane takes the arrows and the hotkey letters away from the prompt.
 // The person clicks the pane (or ctrl+x tab) to use its keys.
@@ -133,6 +128,7 @@ export const register: Register = on => {
       )
       return {}
     }
+    if (!(await inTerminal($))) return { text: 'The diagram pane opens only in a terminal.' }
     const opened = await open($)
     return { text: opened.isPlaced ? 'Diagram pane opened.' : `Diagram pane is waiting: ${opened.reason}` }
   })
@@ -140,7 +136,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     const sources = e.agentId || e.reason !== 'answer' ? [] : extractMermaid(e.answer)
-    if (sources.length === 0) return result
+    if (sources.length === 0 || !(await inTerminal($))) return result
     // Rendering launches a browser; it runs after the turn so the turn ends on time.
     $.clock.after(0, async () => {
       const before = await read($, diagrams)
@@ -173,13 +169,9 @@ export const register: Register = on => {
     const room = Math.max(1, (e.viewport?.rows ?? 24) - 5)
 
     let body
-    if (!isTerminal) {
-      const bytes = d.png && !d.error ? await $.fs.read(d.png, { as: 'bytes' }).catch(() => null) : null
-      const svg = bytes && svgOf(d, bytes.base64)
-      const { Svg } = $.ui.resolve(e as typeof e & { surface: 'desktop' })
-      // Without a picture the source goes out as a mermaid fence, which a surface may draw itself.
-      body = svg ? <Svg source={svg} alt={d.title} /> : <Markdown text={'```mermaid\n' + d.source + '\n```'} />
-    } else if (d.error) body = <Box flexDirection="column"><Text color="red">{d.error}</Text><Text dimColor>{d.source}</Text></Box>
+    // An app that shows a terminal session has no Image; it gets the source as a mermaid fence, which it may draw itself.
+    if (!isTerminal) body = <Markdown text={'```mermaid\n' + d.source + '\n```'} />
+    else if (d.error) body = <Box flexDirection="column"><Text color="red">{d.error}</Text><Text dimColor>{d.source}</Text></Box>
     else if (!d.png || !d.width || !d.height) body = <Text dimColor>rendering…</Text>
     else {
       const { Image } = $.ui.resolve(e as typeof e & { surface: 'terminal' })
