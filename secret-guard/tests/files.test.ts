@@ -6,7 +6,8 @@ const entry = (name: string, kind: FsEntry['kind'] = 'file', isLink = false): Fs
 const TREE: Record<string, FsEntry[]> = {
   '/w': [entry('.env'), entry('.env.example'), entry('notes', 'other', true), entry('docs', 'dir'), entry('awsdir', 'other', true), entry('src', 'dir')],
   '/w/docs': [entry('a.md')],
-  '/w/src': Array.from({ length: 40 }, (_, at) => entry(`f${at}.ts`)),
+  // More files than one command may look up, so a glob over them passes only with one stat for the folder.
+  '/w/src': Array.from({ length: 1100 }, (_, at) => entry(`f${at}.ts`)),
   '/Users/me': [entry('.aws', 'dir'), entry('.awsx', 'dir')],
   '/Users/me/.aws': [entry('credentials'), entry('config')],
   '/Users/me/.awsx': [],
@@ -87,13 +88,18 @@ test('quoted words, options, listings, echo and missing files make no call or pa
   expect(calls.filter(call => call.includes('/w/.e') || call.includes('/notes'))).toEqual([])
 })
 
-test('a command that needs more than 32 calls is refused, a smaller one passes', async ($, on) => {
+test('a command that needs more than 1024 calls is refused, a smaller one passes', async ($, on) => {
   const { calls, bash } = await setUp($, on)
   const words = (count: number) => Array.from({ length: count }, (_, at) => `/w/docs/n${at}`).join(' ')
-  expect(await bash(`cat ${words(31)}`)).toBeUndefined()
+  expect(await bash(`cat ${words(1023)}`)).toBeUndefined()
+  // A loop's words are no files, but each one is looked up.
+  expect(await bash(`for n in ${Array.from({ length: 43 }, (_, at) => 519 + at).join(' ')}; do sed -n "\${n}p" /w/docs/a.md; done`)).toBeUndefined()
+  expect(await bash(`cat /w/docs/{${words(100).replaceAll(' ', ',')}}`)).toBeUndefined()
+  expect(await bash(`cat ${words(100)} /w/notes`)).toContain('/w/notes leads to a credential file')
   calls.length = 0
-  expect(await bash(`cat ${words(40)}`)).toContain('needs more than 32 file system checks. Split it')
-  expect(calls).toHaveLength(32)
+  expect(await bash(`cat ${words(1040)}`)).toContain('needs more than 1024 file system checks. Split it')
+  expect(calls).toHaveLength(1024)
+  expect(await bash(`cat /w/docs/${'{a,b}'.repeat(11)}`)).toContain('needs more than 1024 file system checks. Split it')
 })
 
 test('a credential file added with @, by name or through a link, is not attached', async ($, on) => {

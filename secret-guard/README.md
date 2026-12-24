@@ -86,7 +86,7 @@ Turn it on only on a Team or Enterprise plan or with managed settings. On any ot
   - A relative path is looked up in the shell's current folder, so a `cd` in an earlier command counts. A plain `cd <folder>` earlier in the same command counts too, but a `cd` there with a quote or a `$` sends the check to the wrong folder.
   - `**` matches one folder level, like `*`. As in the shell, `*` skips a dotfile, so `cat *` does not check `.env`, but `cat .*` does. When the command may turn on dotglob (`shopt`, `set`, `setopt`, `eval`, `source`, `GLOBIGNORE`, or zsh's `*(D)`), `*` matches a dotfile too. The check assumes your shell profile does not turn dotglob on.
   - A path with `$` or a backtick, other than a leading `$HOME`, is not looked up.
-  - A command that needs more than 32 file system calls is refused. Split it, or name the files instead of a pattern.
+  - A command that needs more than 1024 file system calls is refused. Split it, or name the files instead of a pattern.
 - A script Claude writes and runs (`python -c …`, `node -e …`) can open any file. The mod cannot see what it opens; it hides known key formats in the output, nothing more.
 - The mod does not read quoted text as commands. So `grep -E "(export )?" file` runs.
 - A backslash in quotes is part of a search pattern, so `grep -rn '\.env' .` runs. Outside quotes it escapes the next character, so `cat \.env` is still blocked. A backslash separates directories only in a Windows path (`C:\…`, `\\server\…`).

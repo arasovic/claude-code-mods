@@ -609,7 +609,9 @@ const fileWords = (command: string) => {
   return words
 }
 
-const FS_CALLS = 32
+// Every plain word costs a call, the numbers of a `for` loop too, so a low limit refuses everyday commands. The calls run one by one
+// and stop the hook's 10-second clock, so this keeps the wait short.
+const FS_CALLS = 1024
 const TOO_MANY = `the command needs more than ${FS_CALLS} file system checks`
 const TOO_MANY_HINT = 'Split it into smaller commands, or name the files instead of a pattern.'
 const TOO_MUCH_HINT = `Name fewer files in one call, or tell the user that ${PROJECT_FILE} holds globs that are slow to match.`
