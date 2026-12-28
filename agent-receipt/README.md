@@ -9,8 +9,8 @@ When a subagent reports back, agent-receipt adds a receipt under its report. Cla
 ```text
 agent-receipt: recorded by Claude Code while this agent's tools ran; the agent did not write this part.
 Commands: 4 run, 1 failed, 1 started in the background (outcome not recorded)
-- ok: git status
-- ok: npm run build
+- ok, before the last edit: git status
+- ok, before the last edit: npm run build
 - failed: npm test
 - started in the background: npm run e2e
 - ok: # Show what changed (+1 line)
@@ -30,6 +30,7 @@ The receipt is part of the report, so you see it too, wherever the Agent result 
   - `ran (result withheld)`: it ran, and then another mod kept its result from the agent.
   - `refused`: it did not run. The permission check, a settings hook or another mod refused it.
   - `answered by another mod`: another mod gave the answer or the refusal in place of the command. It may not have run.
+- `before the last edit` follows the mark of each command that ended before the agent's last edit. Tests with these words did not run on the final files.
 - `Edited` lists the files that a successful Edit, Write or NotebookEdit changed: the first 15, then "and N more".
 - `Other calls` counts each other tool the agent called, the most used first. A second line counts how many of those failed, were refused, or ran with the result withheld. An edit that Claude Code turned down before it ran, such as one whose old text is not in the file, counts as refused.
 - A line break or control character in a command, a path or a tool name shows as a space, so none of them can add a line to the receipt.
@@ -42,6 +43,7 @@ The receipt is part of the report, so you see it too, wherever the Agent result 
 
 - `ok` means Claude Code saw no error from the call. It does not say whether the command did what the report claims.
 - A hidden failure gets its mark only when the printed text shows it. When `| head` or `| tail` cuts the test summary off, or the output goes to a file, the command stays `ok`. The mark also needs a field that Claude Code keeps for its own use. If an update removes the field, these commands show as `ok` again.
+- `before the last edit` looks only at Edit, Write and NotebookEdit. A command that changes files, such as `sed -i` or a formatter, does not count as an edit.
 - Only subagents are recorded. Calls on the main thread are not.
 - When a subagent starts an agent of its own, that agent's receipt goes to the subagent alone. Its calls are not in the receipt you see. A line at the end says so when the receipt counts an `Agent` or a `Skill` call.
 - Only the first line of a command shows, and `(no command)` when the call had none. A script that runs other programs counts as one command.

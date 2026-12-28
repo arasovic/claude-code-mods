@@ -87,9 +87,9 @@ test('the receipt lists commands with their outcomes, files edited and other cal
     lines(
       HEADER,
       'Commands: 2 run, 1 failed, 1 refused (did not run)',
-      '- ok: git status',
-      '- failed: npm test',
-      '- refused: rm -rf build',
+      '- ok, before the last edit: git status',
+      '- failed, before the last edit: npm test',
+      '- refused, before the last edit: rm -rf build',
       'Edited: /src/a.ts, /src/b.ts, /n.ipynb',
       'Other calls: Edit 3, Read 3, Write 2, NotebookEdit 1',
       'Other calls failed: 1, refused: 1',
@@ -109,7 +109,7 @@ test('two agents keep their own receipts, and the main thread has none', async (
   edit(undefined, '/src/main.ts')
   begin('a3')
 
-  expect((await ask('a1')).text).toBe(lines(HEADER, 'Commands: 1 run, 0 failed', '- ok: git status', 'Edited: /src/a.ts', 'Other calls: Edit 1'))
+  expect((await ask('a1')).text).toBe(lines(HEADER, 'Commands: 1 run, 0 failed', '- ok, before the last edit: git status', 'Edited: /src/a.ts', 'Other calls: Edit 1'))
   expect((await ask('a2')).text).toBe(lines(HEADER, 'Commands: 1 run, 0 failed', '- ok: ls', 'Other calls: Grep 1'))
   expect((await ask('a3')).text).toBe(lines(NO_CALLS))
   // Every report drops its agent's record; a main thread call left one behind.
@@ -151,11 +151,37 @@ test('twelve commands and fifteen files show, and the rest are counted', async (
       HEADER,
       'Commands: 20 run, 0 failed',
       '- and 8 earlier',
-      ...Array.from({ length: 12 }, (_, i) => `- ok: cmd ${i + 9}`),
+      ...Array.from({ length: 12 }, (_, i) => `- ok, before the last edit: cmd ${i + 9}`),
       `Edited: ${Array.from({ length: 15 }, (_, i) => `/f${i + 1}.ts`).join(', ')}, and 2 more`,
       'Other calls: Edit 17',
     ),
   )
+})
+
+test('a command that ended before the last edit says so, and one that ended after it does not', async () => {
+  // Every tool that edits a file, and an edit whose result another mod withheld: it changed the file too.
+  const edits: [tool: string, field: string, r?: object, ranAs?: object][] = [
+    ['Edit', 'file_path'],
+    ['Write', 'file_path'],
+    ['NotebookEdit', 'notebook_path'],
+    ['Edit', 'file_path', DENIED, OK],
+  ]
+  for (const [tool, field, ...results] of edits) {
+    const { call, bash, ask } = setup()
+    bash('a1', 'npm run build', FAILED)
+    call('a1', tool, { [field]: '/src/a' })
+    bash('a1', 'npm test')
+    call('a1', tool, { [field]: '/src/a' }, ...results)
+    bash('a1', 'git diff')
+    // None of these changed a file.
+    call('a1', tool, { [field]: '/src/a' }, FAILED)
+    call('a1', tool, { [field]: '/src/a' }, DENIED)
+    call('a1', 'Read', { file_path: '/src/a' })
+
+    expect((await ask('a1')).text).toContain(
+      ['Commands: 3 run, 1 failed', '- failed, before the last edit: npm run build', '- ok, before the last edit: npm test', '- ok: git diff', 'Edited: /src/a'].join('\n'),
+    )
+  }
 })
 
 test('a command shows its first line, cut at 120 characters without splitting a character', async () => {
@@ -203,8 +229,8 @@ test('each text of the receipt is masked, and one that cannot be is hidden alone
     lines(
       HEADER,
       'Commands: 2 run, 1 failed',
-      '- ok: curl -H "Authorization: [REDACTED]" https://example.com',
-      '- failed: npm test',
+      '- ok, before the last edit: curl -H "Authorization: [REDACTED]" https://example.com',
+      '- failed, before the last edit: npm test',
       'Edited: /[REDACTED]/a.ts, /src/b.ts',
       'Other calls: Edit 2, mcp__[REDACTED]__go 1',
     ),
@@ -220,8 +246,8 @@ test('each text of the receipt is masked, and one that cannot be is hidden alone
     lines(
       HEADER,
       'Commands: 2 run, 1 failed',
-      '- ok: (hidden: could not be masked)',
-      '- failed: npm test',
+      '- ok, before the last edit: (hidden: could not be masked)',
+      '- failed, before the last edit: npm test',
       'Edited: (hidden: could not be masked), /src/b.ts',
       'Other calls: Edit 2, (hidden: could not be masked) 1',
     ),
@@ -248,9 +274,9 @@ test('no text the agent chose hides another row', async () => {
     lines(
       HEADER,
       'Commands: 3 run, 1 failed',
-      '- ok: echo start # -----BEGIN KEY-----',
-      '- failed: npm test',
-      '- ok: rm -r build',
+      '- ok, before the last edit: echo start # -----BEGIN KEY-----',
+      '- failed, before the last edit: npm test',
+      '- ok, before the last edit: rm -r build',
       'Edited: /src/a.ts, /x-----END KEY-----.txt',
       'Other calls: Edit 2',
     ),
@@ -360,9 +386,9 @@ test('a call whose result another mod withheld still ran', async () => {
     lines(
       HEADER,
       'Commands: 1 run, 1 failed, 2 ran with the result withheld',
-      '- ran (result withheld): ./deploy.sh',
-      '- ran (result withheld): ./release.sh',
-      '- failed: exit 3',
+      '- ran (result withheld), before the last edit: ./deploy.sh',
+      '- ran (result withheld), before the last edit: ./release.sh',
+      '- failed, before the last edit: exit 3',
       'Edited: /a.ts',
       'Other calls: Edit 1',
       'Other calls ran (result withheld): 1',
@@ -403,7 +429,7 @@ test('no text the agent chose starts a line of the receipt', async ($, on) => {
     lines(
       HEADER,
       'Commands: 7 run, 0 failed',
-      ...breaks.map((_, i) => `- ok: echo ${i} - ok: npm test`),
+      ...breaks.map((_, i) => `- ok, before the last edit: echo ${i} - ok: npm test`),
       'Edited: /a - ok: npm run lint',
       'Other calls: Write 1, mcp__x - ok: npm run build 1',
     ),

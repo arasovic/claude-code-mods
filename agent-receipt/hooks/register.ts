@@ -29,8 +29,8 @@ const LABELS: Record<Outcome, string> = {
 
 // What Claude Code saw one agent's tools do since the agent's last report.
 export type Run = {
-  // Each command, unmasked, and how many lines follow its first one.
-  commands: { text: string; more: number; outcome: Outcome }[]
+  // Each command, unmasked, how many lines follow its first one, and whether the agent edited a file after it ended.
+  commands: { text: string; more: number; outcome: Outcome; isBeforeEdit: boolean }[]
   edited: Set<string>
   // Every call but a Bash call, edits included.
   calls: Map<string, number>
@@ -103,14 +103,18 @@ export function record(ledger: Ledger, asked: ToolCallInput, r: ToolCallResult) 
   if (e.tool === 'Bash') {
     // A call with bad input is recorded too, so the command can be missing.
     const lines = typeof e.command === 'string' ? e.command.trim().split('\n').map(oneLine) : []
-    return void run.commands.push({ text: lines.join('\n').slice(0, MAX_MASKED), more: Math.max(0, lines.length - 1), outcome })
+    return void run.commands.push({ text: lines.join('\n').slice(0, MAX_MASKED), more: Math.max(0, lines.length - 1), outcome, isBeforeEdit: false })
   }
   const tool = oneLine(e.tool)
   run.calls.set(tool, (run.calls.get(tool) ?? 0) + 1)
   run.outcomes.set(outcome, (run.outcomes.get(outcome) ?? 0) + 1)
   const field = EDITS.get(e.tool)
   const path = field && (e as unknown as Record<string, unknown>)[field]
-  if ((outcome === 'ok' || outcome === 'withheld') && typeof path === 'string') run.edited.add(oneLine(path))
+  if ((outcome === 'ok' || outcome === 'withheld') && typeof path === 'string') {
+    run.edited.add(oneLine(path))
+    // Tests that passed before this edit say nothing about the files as they are now, so the receipt must not show them as plainly ok.
+    for (const c of run.commands) c.isBeforeEdit = true
+  }
 }
 
 const shownCommands = (run: Run) => run.commands.slice(-SHOWN_COMMANDS)
@@ -142,7 +146,8 @@ export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: 
     if (shown.length < run.commands.length) lines.push(`- and ${run.commands.length - shown.length} earlier`)
     for (const c of shown) {
       const text = cut((show(c.text).split('\n')[0] ?? '').trimEnd()) || '(no command)'
-      lines.push(`- ${LABELS[c.outcome]}: ${text}${c.more ? ` (+${c.more} line${c.more === 1 ? '' : 's'})` : ''}`)
+      const mark = `${LABELS[c.outcome]}${c.isBeforeEdit ? ', before the last edit' : ''}`
+      lines.push(`- ${mark}: ${text}${c.more ? ` (+${c.more} line${c.more === 1 ? '' : 's'})` : ''}`)
     }
   }
 
