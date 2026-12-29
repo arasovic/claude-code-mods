@@ -89,7 +89,7 @@
     {
       "name": "agent-receipt",
       "source": "./agent-receipt",
-      "description": "Adds a receipt to each subagent's report, recorded while its tools ran: the commands it ran and which failed, the files it edited, and a count of its other calls"
+      "description": "Adds a receipt to each subagent's report, recorded while its tools ran: the commands it ran and which failed, its git commands that can change branches, history or uncommitted work, the files it edited, and a count of its other calls"
     },
     {
       "name": "quiet-ui",

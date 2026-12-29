@@ -6,6 +6,8 @@ const MAX_MASKED = 100_000
 const HIDDEN = '(hidden: could not be masked)'
 const SHOWN_COMMANDS = 12
 const SHOWN_FILES = 15
+const SHOWN_GIT = 10
+const SHOWN_TESTS = 5
 // The tools that edit a file, and the input field that names it.
 const EDITS = new Map([
   ['Edit', 'file_path'],
@@ -27,10 +29,17 @@ const LABELS: Record<Outcome, string> = {
   answered: 'answered by another mod',
 }
 
+// A command found in a shell command, the directory an earlier `cd` of the same call went to, and whether its output went into another program.
+export type Found = { text: string; cd?: string; isPiped?: boolean }
+type Listed = { text: string; more: number; outcome: Outcome; isBeforeEdit: boolean }
+
 // What Claude Code saw one agent's tools do since the agent's last report.
 export type Run = {
   // Each command, unmasked, how many lines follow its first one, and whether the agent edited a file after it ended.
-  commands: { text: string; more: number; outcome: Outcome; isBeforeEdit: boolean }[]
+  commands: Listed[]
+  // Unmasked: each git command of those calls that can change something, and the last run of each test or check, with its call.
+  git: Found[]
+  tests: Map<string, Found & { call: Listed }>
   edited: Set<string>
   // Every call but a Bash call, edits included.
   calls: Map<string, number>
@@ -59,9 +68,46 @@ const cut = (line: string) => {
   return chars.length > MAX_COMMAND ? `${chars.slice(0, MAX_COMMAND - 1).join('')}…` : line
 }
 
+// The parts of the patterns that find the programs of a shell command.
+const QUOTED = String.raw`"(?:\\.|[^"\\])*"|'[^']*'`
+const WORD = String.raw`(?:${QUOTED}|\$\([^()]*\)|[^\s"';&|()\x60])+`
+// A program can stand after a separator, and after shell words, wrappers, their flags and assignments. The `)` of a `$(…)` and the `{` of `${…}` separate nothing.
+const START = String.raw`(?:[;&|\n\x60]|(?<!=)\(|\)(?<!\([^()\n]*\))|\{(?=\s)|^)[ \t]*(?:(?:do|then|else|elif|if|while|until|!|time|sudo|env|nohup|nice|command(?![ \t]+-[vV])|exec|xargs|timeout|-[^\s;&|]*|\d+[smhd]?|\w+=(?:${QUOTED}|\$\([^()]*\)|[^\s"';&|()\x60])*)[ \t]+)*`
+const COMMAND = String.raw`(?:${QUOTED}|\$\([^()]*\)|\\.|[<>]&|&>|(?<!\s)#|[^;&|\n()\x60"'\\#])*`
+// Quoted texts, escapes and comments come first, so that nothing inside them is found. A command is only looked at, so that those inside it are found too.
+const SCAN = new RegExp(String.raw`${QUOTED}|\\.|(?<!\S)#.*|${START}(?:cd[ \t]+(?<cd>${WORD})|(?=(?<command>${COMMAND})(?<pipe>\|(?!\|))?))`, 'g')
+// The value of an option starts with no dash: two readings of "-c -c -c" would grow without bound, and the engine then finds nothing.
+const GIT = new RegExp(String.raw`^git(?:[ \t]+-(?:(?:[Cc]|-git-dir|-work-tree)[ \t]+(?!-))?${WORD})*[ \t]+(?:stash(?![ \t]+(?:list|show)\b)|reset|restore|checkout|switch|clean|rebase|merge|pull|cherry-pick|revert|am|commit|push|filter-branch|filter-repo|update-ref|worktree[ \t]+remove|tag(?=.*[ \t](?:-d|--delete)\b)|branch(?=.*[ \t](?:-[a-zA-Z]*[dDmMf]|--(?:delete|move|force)\b)))(?![\w-])`)
+// A test or a check goes by the names in its words. Programs that only read, print, move or handle packages are none.
+const TEST_NAME = /(?<![a-z\d])(?:tests?|pytest|unittest|jest|vitest|mocha|ava|jasmine|karma|cypress|playwright|rspec|phpunit|pest|ctest|nextest|gotestsum|tox|nox|bats|e2e|checks?|verify|validate|specs?)(?![a-z\d])/i
+const NO_TEST = /^(?:\w+=|\[|\{\s|(?:cat|ls|grep|egrep|fgrep|rg|sed|awk|head|tail|less|wc|find|jq|git|echo|printf|tee|export|cd|cp|mv|rm|mkdir|touch|chmod|diff|stat|test|which|type|command|pgrep|pkill|for|case)(?![^\s<>]))/
+const INSTALL = /^(?:(?:python[\d.]* -m |uv )?(?:npm|pnpm|yarn|bun|pip3?|poetry|uv|cargo|gem|bundle|composer|brew|apt|apt-get|apk) +(?:-\S+ +)*(?:install|i|ci|add|uninstall|remove|rm|ls|list|view|info|why|show)|(?:npx |pnpm exec |yarn )?(?:playwright|cypress) +install)(?![\w:-])/
+// Quoted texts, substitutions and the targets of redirections are no words of a command.
+const NO_WORDS = new RegExp(String.raw`${QUOTED}|\$\([^()]*\)|[<>]+&?[ \t]*[^\s<>]*`, 'g')
+// The body of a heredoc is data.
+const HEREDOC = /((?<!<)<<(?!<)-?[ \t]*["']?([A-Za-z_]\w*).*)\n(?:[\s\S]*?\n)??\t*\2(?![^\n)])/g
+
+const isTest = (command: string) =>
+  !NO_TEST.test(command) && !INSTALL.test(command) && command.replace(NO_WORDS, ' ').split(/\s+/).some(word => (word === '--test' || !word.startsWith('-')) && TEST_NAME.test(word))
+
+// The commands of one shell command that the receipt names: git that can change branches, history or uncommitted work, and tests and checks.
+export function findCommands(command: string) {
+  const git: Found[] = []
+  const tests: Found[] = []
+  let cd: string | undefined
+  for (const { groups } of command.replace(/\\\n/g, ' ').replace(HEREDOC, '$1').matchAll(SCAN)) {
+    cd = groups?.cd ?? cd
+    const text = groups?.command?.trim().slice(0, MAX_MASKED)
+    if (!text) continue
+    if (GIT.test(text)) git.push({ text, cd })
+    else if (isTest(text)) tests.push({ text, cd, isPiped: groups?.pipe !== undefined })
+  }
+  return { git, tests }
+}
+
 const open = (ledger: Ledger, agentId: string, isWhole: boolean) => {
   let run = ledger.runs.get(agentId)
-  if (!run) ledger.runs.set(agentId, (run = { commands: [], edited: new Set(), calls: new Map(), outcomes: new Map(), isWhole }))
+  if (!run) ledger.runs.set(agentId, (run = { commands: [], git: [], tests: new Map(), edited: new Set(), calls: new Map(), outcomes: new Map(), isWhole }))
   return run
 }
 
@@ -103,7 +149,18 @@ export function record(ledger: Ledger, asked: ToolCallInput, r: ToolCallResult) 
   if (e.tool === 'Bash') {
     // A call with bad input is recorded too, so the command can be missing.
     const lines = typeof e.command === 'string' ? e.command.trim().split('\n').map(oneLine) : []
-    return void run.commands.push({ text: lines.join('\n').slice(0, MAX_MASKED), more: Math.max(0, lines.length - 1), outcome, isBeforeEdit: false })
+    const call = { text: lines.join('\n').slice(0, MAX_MASKED), more: Math.max(0, lines.length - 1), outcome, isBeforeEdit: false }
+    if (outcome !== 'refused' && typeof e.command === 'string') {
+      const { git, tests } = findCommands(e.command)
+      run.git.push(...git)
+      for (const test of tests) {
+        // Deleted first, so that a test that ran again stands at the place of its last run.
+        const key = JSON.stringify([test.text, test.cd])
+        run.tests.delete(key)
+        run.tests.set(key, { ...test, call })
+      }
+    }
+    return void run.commands.push(call)
   }
   const tool = oneLine(e.tool)
   run.calls.set(tool, (run.calls.get(tool) ?? 0) + 1)
@@ -119,6 +176,9 @@ export function record(ledger: Ledger, asked: ToolCallInput, r: ToolCallResult) 
 
 const shownCommands = (run: Run) => run.commands.slice(-SHOWN_COMMANDS)
 const shownFiles = (run: Run) => [...run.edited].slice(0, SHOWN_FILES)
+const shownGit = (run: Run) => run.git.slice(-SHOWN_GIT)
+const shownTests = (run: Run) => [...run.tests.values()].slice(-SHOWN_TESTS)
+const markOf = (call: Listed) => `${LABELS[call.outcome]}${call.isBeforeEdit ? ', before the last edit' : ''}`
 
 // `masked` gives the masked form of each text that the agent chose. One that is not in it stays hidden.
 export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: boolean; masked: Map<string, string> }) {
@@ -127,6 +187,15 @@ export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: 
   const scope = !run.isWhole ? ' (the mod did not see it start, so earlier calls may be missing)' : isRepeat ? ' (since its last report)' : ''
   const lines = [`agent-receipt: recorded by Claude Code while this agent's tools ran${scope}; the agent did not write this part.`]
   const show = (text: string) => masked.get(text) ?? HIDDEN
+
+  // These two rows name commands from any line of any call, also of a call that the list below no longer shows.
+  const line = (text: string) => cut(oneLine(show(text)))
+  const at = ({ text, cd, isPiped }: Found) => `${line(text)}${isPiped ? ' | …' : ''}${cd ? ` (after cd ${line(cd)})` : ''}`
+  const row = (label: string, total: number, shown: string[]) => {
+    if (total) lines.push(`${label}: ${[...(total > shown.length ? [`and ${total - shown.length} earlier`] : []), ...shown].join('; ')}`)
+  }
+  row('Git commands in this run that can change branches, history or uncommitted work', run.git.length, shownGit(run).map(at))
+  row('Tests and checks in this run, each with the outcome of its whole call', run.tests.size, shownTests(run).map(t => `${at(t)} (${markOf(t.call)})`))
 
   if (run.commands.length) {
     const count = (outcome: Outcome) => run.commands.filter(c => c.outcome === outcome).length
@@ -146,8 +215,7 @@ export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: 
     if (shown.length < run.commands.length) lines.push(`- and ${run.commands.length - shown.length} earlier`)
     for (const c of shown) {
       const text = cut((show(c.text).split('\n')[0] ?? '').trimEnd()) || '(no command)'
-      const mark = `${LABELS[c.outcome]}${c.isBeforeEdit ? ', before the last edit' : ''}`
-      lines.push(`- ${mark}: ${text}${c.more ? ` (+${c.more} line${c.more === 1 ? '' : 's'})` : ''}`)
+      lines.push(`- ${markOf(c)}: ${text}${c.more ? ` (+${c.more} line${c.more === 1 ? '' : 's'})` : ''}`)
     }
   }
 
@@ -182,7 +250,8 @@ export async function report(ledger: Ledger, $: EngineInterface, e: AgentReportI
   // Half of a credential no longer looks like one, so each text is masked before it is cut.
   // Each is masked on its own: a rule that spans lines would take the rows between two texts with it.
   const masked = new Map<string, string>()
-  const texts = run ? [...shownCommands(run).map(c => c.text), ...shownFiles(run), ...run.calls.keys()] : []
+  const found = run ? [...shownGit(run), ...shownTests(run)].flatMap(f => (f.cd ? [f.text, f.cd] : [f.text])) : []
+  const texts = run ? [...shownCommands(run).map(c => c.text), ...found, ...shownFiles(run), ...run.calls.keys()] : []
   await Promise.allSettled(texts.map(async text => masked.set(text, await $.session.redact(text))))
   const text = receipt(run, { isRepeat, masked })
   return { ...r, text: r.text ? `${r.text}\n\n${text}` : text }
