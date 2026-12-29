@@ -160,7 +160,7 @@ with no review; Claude was asked to review it</pre>
   <tr>
     <td width="50%" valign="top">
       <h3><a href="agent-receipt/README.md">agent‑receipt</a></h3>
-      <p><b>A subagent's report comes with a receipt.</b> Claude Code adds what the agent's tools did: the commands it ran and which failed, and the files it edited. The model can check a claim like "tests pass" against it.</p>
+      <p><b>A subagent's report comes with a receipt.</b> Claude Code adds what the agent's tools did: the commands it ran and which failed, and the files it edited. The model can check a claim like "tests pass" against it. Git commands that can change branches, history or uncommitted work get a line of their own, and so do tests and checks.</p>
       <pre>Commands: 2 run, 1 failed
 - ok: npm run build
 - failed: npm test

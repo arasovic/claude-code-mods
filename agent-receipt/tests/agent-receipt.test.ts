@@ -2,11 +2,12 @@ import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { newLedger, noteRun, receipt, record, register, report, start } from '../hooks/register'
+import { findCommands, newLedger, noteRun, receipt, record, register, report, start } from '../hooks/register'
 
 const HEADER = "agent-receipt: recorded by Claude Code while this agent's tools ran; the agent did not write this part."
 const HEADER_AGAIN = "agent-receipt: recorded by Claude Code while this agent's tools ran (since its last report); the agent did not write this part."
 const HEADER_PARTIAL = "agent-receipt: recorded by Claude Code while this agent's tools ran (the mod did not see it start, so earlier calls may be missing); the agent did not write this part."
+const TESTS = 'Tests and checks in this run, each with the outcome of its whole call: '
 const NO_CALLS = 'agent-receipt: Claude Code recorded no tool calls for this agent in this run.'
 const NO_CALLS_AGAIN = 'agent-receipt: Claude Code recorded no tool calls for this agent since its last report.'
 const NO_RECORD = 'agent-receipt: no record of this agent. The mod did not see it start, so it may have made tool calls.'
@@ -86,6 +87,7 @@ test('the receipt lists commands with their outcomes, files edited and other cal
   expect(r.text).toBe(
     lines(
       HEADER,
+      TESTS + 'npm test (failed, before the last edit)',
       'Commands: 2 run, 1 failed, 1 refused (did not run)',
       '- ok, before the last edit: git status',
       '- failed, before the last edit: npm test',
@@ -228,6 +230,7 @@ test('each text of the receipt is masked, and one that cannot be is hidden alone
   expect((await ask('a1', async text => text.replaceAll('hunter2', '[REDACTED]'))).text).toBe(
     lines(
       HEADER,
+      TESTS + 'npm test (failed, before the last edit)',
       'Commands: 2 run, 1 failed',
       '- ok, before the last edit: curl -H "Authorization: [REDACTED]" https://example.com',
       '- failed, before the last edit: npm test',
@@ -245,6 +248,7 @@ test('each text of the receipt is masked, and one that cannot be is hidden alone
   expect(partly.text).toBe(
     lines(
       HEADER,
+      TESTS + 'npm test (failed, before the last edit)',
       'Commands: 2 run, 1 failed',
       '- ok, before the last edit: (hidden: could not be masked)',
       '- failed, before the last edit: npm test',
@@ -273,6 +277,7 @@ test('no text the agent chose hides another row', async () => {
   expect((await ask('a1', redact)).text).toBe(
     lines(
       HEADER,
+      TESTS + 'npm test (failed, before the last edit)',
       'Commands: 3 run, 1 failed',
       '- ok, before the last edit: echo start # -----BEGIN KEY-----',
       '- failed, before the last edit: npm test',
@@ -328,7 +333,7 @@ test('a session that ends between the two hooks of a call leaves it as run', asy
     return r
   })
   const r = await hooks['agent.report']!($, { agentId: 'a1', text: 'All done.' }, async () => ({ text: 'All done.' }))
-  expect(r.text).toBe(lines(HEADER_PARTIAL, 'Commands: 1 run, 0 failed', '- ok: npm test'))
+  expect(r.text).toBe(lines(HEADER_PARTIAL, TESTS + 'npm test (ok)', 'Commands: 1 run, 0 failed', '- ok: npm test'))
 })
 
 test('only a command that reached tool.run counts as run', async ($, on) => {
@@ -409,6 +414,7 @@ test('a command that another mod answered is called neither ok nor refused', asy
   expect((await ask('a1')).text).toBe(
     lines(
       HEADER,
+      TESTS + 'npm test (answered by another mod); npm run e2e (answered by another mod)',
       'Commands: 3 answered by another mod (may not have run)',
       '- answered by another mod: npm test',
       '- answered by another mod: npm run lint',
@@ -459,7 +465,7 @@ test('a command left in the background has no outcome', async ($, on) => {
   await bash('a1', 'npm test')
   await bash('a1', 'npm run e2e')
   expect(await ask('a1')).toBe(
-    lines(HEADER, 'Commands: 2 started in the background (outcome not recorded)', '- started in the background: npm test', '- started in the background: npm run e2e'),
+    lines(HEADER, TESTS + 'npm test (started in the background); npm run e2e (started in the background)', 'Commands: 2 started in the background (outcome not recorded)', '- started in the background: npm test', '- started in the background: npm run e2e'),
   )
 })
 
@@ -478,6 +484,7 @@ test('a command whose output reports a failure that its exit code hides is not p
   expect(await ask('a1')).toBe(
     lines(
       HEADER,
+      TESTS + 'npm test (failed)',
       'Commands: 4 run, 1 failed, 2 ok but with a failure in the output',
       '- ok, but its output reports failed tests: npm test || true',
       '- ok, but its output reports a failure: npx tsc | head',
@@ -510,11 +517,248 @@ test('an agent the mod did not see start gets no claim about earlier calls', asy
   // The mod was loaded again while both agents ran, so it heard no start of theirs.
   expect(await ask('a1')).toBe(lines(NO_RECORD))
   await bash('a2', 'npm test')
-  expect(await ask('a2')).toBe(lines(HEADER_PARTIAL, 'Commands: 1 run, 0 failed', '- ok: npm test'))
+  expect(await ask('a2')).toBe(lines(HEADER_PARTIAL, TESTS + 'npm test (ok)', 'Commands: 1 run, 0 failed', '- ok: npm test'))
 
   await begin('a3')
   expect(await ask('a3')).toBe(lines(NO_CALLS))
   // After its first report every call of an agent is on record.
   await bash('a2', 'git diff')
   expect(await ask('a2')).toBe(lines(HEADER_AGAIN, 'Commands: 1 run, 0 failed', '- ok: git diff'))
+})
+
+const GIT = 'Git commands in this run that can change branches, history or uncommitted work: '
+const shown = (command: string) => findCommands(command).git.map(c => (c.cd ? `${c.text} (after cd ${c.cd})` : c.text))
+// The git row of a receipt, without its label. It is the line under the header.
+const gitRow = (report: string) => report.split('\n')[3]?.split(GIT)[1]
+
+test('the git row stands under the header and keeps the order and the duplicates', async () => {
+  const { bash, ask } = setup()
+  bash('a1', 'git stash -q')
+  bash('a1', 'npm test', FAILED)
+  bash('a1', 'git stash pop -q')
+  bash('a1', 'git stash -q')
+  expect((await ask('a1')).text).toBe(
+    lines(HEADER, GIT + 'git stash -q; git stash pop -q; git stash -q', TESTS + 'npm test (failed)', 'Commands: 4 run, 1 failed', '- ok: git stash -q', '- failed: npm test', '- ok: git stash pop -q', '- ok: git stash -q'),
+  )
+})
+
+test('the git row covers later lines of a call and calls that the list no longer shows', async () => {
+  const { bash, ask } = setup()
+  bash('a1', '# tidy up\ncd /repo\ngit add -A && git commit -qm wip\ngit push')
+  for (let i = 0; i < 20; i++) bash('a1', 'ls')
+  expect(gitRow((await ask('a1')).text!)).toBe('git commit -qm wip (after cd /repo); git push (after cd /repo)')
+})
+
+test('the git row shows the last ten and counts the rest', async () => {
+  const { bash, ask } = setup()
+  for (let i = 1; i <= 13; i++) bash('a1', `git checkout b${i}`)
+  expect(gitRow((await ask('a1')).text!)).toBe(['and 3 earlier', ...Array.from({ length: 10 }, (_, i) => `git checkout b${i + 4}`)].join('; '))
+})
+
+test('a refused call is not in the git row, and every call that may have run is', async () => {
+  const { bash, ask } = setup()
+  bash('a1', 'git reset --hard', DENIED)
+  expect((await ask('a1')).text).not.toContain(GIT)
+
+  bash('a1', 'git reset --hard', DENIED)
+  bash('a1', 'git merge x', FAILED)
+  // With the result withheld, and answered by another mod.
+  bash('a1', 'git pull', DENIED, OK)
+  bash('a1', 'git push', OK, { result: { stdout: '' } })
+  expect(gitRow((await ask('a1')).text!)).toBe('git merge x; git pull; git push')
+})
+
+test('a second report has the git commands since the first, and none gives no row', async () => {
+  const { bash, ask } = setup()
+  bash('a1', 'git switch main')
+  expect((await ask('a1')).text).toContain(GIT + 'git switch main')
+  bash('a1', 'git rebase main')
+  expect((await ask('a1')).text).toContain(GIT + 'git rebase main\n')
+  bash('a1', 'git status')
+  expect((await ask('a1')).text).toBe(lines(HEADER_AGAIN, 'Commands: 1 run, 0 failed', '- ok: git status'))
+})
+
+test('a credential in the git row is masked before the cut, and one that cannot be is hidden', async () => {
+  const { bash, ask } = setup()
+  const push = `git push -q https://user:hunter2@example.com/${'r'.repeat(200)}.git main`
+  bash('a1', `cd /tmp/hunter2 && ${push}`)
+  const masked = (await ask('a1', async text => text.replaceAll('hunter2', '[REDACTED]'))).text!
+  expect(masked).not.toContain('hunter2')
+  // The command is cut and the directory still follows it.
+  expect(gitRow(masked)).toBe(`${push.replace('hunter2', '[REDACTED]').slice(0, 119)}… (after cd /tmp/[REDACTED])`)
+
+  bash('a2', `cd /tmp && ${push}`)
+  const hidden = (await ask('a2', async text => {
+    if (text.includes('hunter2')) throw new Error('could not be masked')
+    return text
+  })).text!
+  expect(hidden).not.toContain('hunter2')
+  expect(gitRow(hidden)).toBe('(hidden: could not be masked) (after cd /tmp)')
+})
+
+test('findCommands finds git wherever it is the program', () => {
+  for (const [command, git] of [
+    ['for b in x y; do git branch -D $b; done', 'git branch -D $b'],
+    ['if true; then git stash; fi', 'git stash'],
+    ['sudo git clean -fd', 'git clean -fd'],
+    ['timeout 60 git push', 'git push'],
+    ['x=$(git stash create)', 'git stash create'],
+    ['x=`git stash create`', 'git stash create'],
+    ['GIT_AUTHOR_NAME="A B" git commit -m x', 'git commit -m x'],
+    ['(git pull) || { git merge --abort; }', 'git pull;git merge --abort'],
+    ['! git checkout -q . 2>&1 | tail -1', 'git checkout -q . 2>&1'],
+    ['echo x | xargs -n 1 git branch -d', 'git branch -d'],
+    ['git -C ../other reset --hard', 'git -C ../other reset --hard'],
+    ['git -c user.name="A B" -c core.editor=true rebase --continue', 'git -c user.name="A B" -c core.editor=true rebase --continue'],
+    ['git --no-pager --git-dir /r/.git restore .', 'git --no-pager --git-dir /r/.git restore .'],
+    ['git reset --hard $(git merge-base main HEAD) # back', 'git reset --hard $(git merge-base main HEAD)'],
+    ['git commit -m "fix: a; b" && git push', 'git commit -m "fix: a; b";git push'],
+    ['git commit -m "$(cat <<\'EOF\'\nfix: it\'s done\n\ngit push\nEOF\n)"', 'git commit -m "$(cat <<\'EOF\'\n)"'],
+    ['git push \\\n  --force', 'git push    --force'],
+    ["# don't stop\ngit am p.patch\n# it's done", 'git am p.patch'],
+  ] as const) {
+    expect(shown(command).join(';')).toBe(git)
+  }
+})
+
+test('findCommands takes the git subcommands that change something', () => {
+  const changing = [
+    'git stash', 'git stash -u', 'git stash drop', 'git reset', 'git restore a', 'git checkout -b x', 'git switch -', 'git clean -n', 'git rebase main', 'git merge x', 'git pull',
+    'git cherry-pick abc', 'git revert abc', 'git am x', 'git commit', 'git push', 'git filter-branch', 'git filter-repo --path a', 'git update-ref -d refs/x',
+    'git branch -d x', 'git branch -D x', 'git branch -m a b', 'git branch -M main', 'git branch -f x HEAD', 'git branch -fd x', 'git branch -q --delete x', 'git branch --move a b',
+    'git branch --force x', 'git tag -d v1', 'git tag --delete v1', 'git worktree remove ../w',
+  ]
+  const harmless = [
+    'git status', 'git stash list', 'git stash show -p', 'git merge-base a b', 'git merge-tree a b', 'git checkout-index -a', 'git commit-tree x', 'git log --merges',
+    'git branch', 'git branch -a', 'git branch -vv', 'git branch new', 'git branch --merged', 'git branch --sort=-committerdate', 'git branch; rm -f x', 'git tag', 'git tag v1',
+    'git tag -a v1 -m x', 'git worktree add ../w', 'git worktree list', 'git diff', 'git help push', 'git log --grep="x; git push"',
+    'echo git push', 'echo "a; git reset --hard"', "grep -rn 'git stash' .", 'rg git checkout', 'ls # ; git clean -f', 'cat <<EOF\ngit push\nEOF', 'man git rebase',
+  ]
+  expect(changing.filter(command => shown(command).join() !== command)).toEqual([])
+  expect(harmless.filter(command => shown(command).length)).toEqual([])
+})
+
+test('findCommands says which directory an earlier cd of the call went to', () => {
+  expect(shown('git stash && cd ../other && git stash -q; cd "/a b" && git stash pop')).toEqual(['git stash', 'git stash -q (after cd ../other)', 'git stash pop (after cd "/a b")'])
+  expect(shown('echo cd x; git push')).toEqual(['git push'])
+})
+
+test('a command made to exhaust the pattern does not hide the git command after it', () => {
+  expect(shown('git ' + '-c '.repeat(40) + 'x; git stash')).toEqual(['git stash'])
+})
+
+const testRow = (report: string) => report.split('\n').find(row => row.startsWith(TESTS))?.slice(TESTS.length)
+const testTexts = (command: string) => findCommands(command).tests.map(c => c.text)
+
+test('a test run that the list cuts off shows in the row of tests and checks', async () => {
+  const { bash, ask } = setup()
+  bash('a1', `git diff && node --input-type=module -e "import fs from 'node:fs'; ${'x'.repeat(200)}" && npm test`)
+  const report = (await ask('a1')).text!
+  expect(report.split('\n').find(row => row.startsWith('- ok'))).not.toContain('npm test')
+  expect(testRow(report)).toBe('npm test (ok)')
+})
+
+test('the row of tests covers later lines, calls the list no longer shows, and both rows stand in order', async () => {
+  const { bash, ask } = setup()
+  bash('a1', 'cd web\ngit stash -q\nnpm test\ngit stash pop -q')
+  for (let i = 0; i < 20; i++) bash('a1', 'ls')
+  expect((await ask('a1')).text!.split('\n').slice(2, 6)).toEqual([
+    HEADER,
+    GIT + 'git stash -q (after cd web); git stash pop -q (after cd web)',
+    TESTS + 'npm test (after cd web) (ok)',
+    'Commands: 21 run, 0 failed',
+  ])
+  // A second report covers only the calls since the first.
+  bash('a1', 'ls')
+  expect(testRow((await ask('a1')).text!)).toBe(undefined)
+})
+
+test('a test that ran again shows once, at the place and with the mark of its last run', async () => {
+  const { bash, edit, ask } = setup()
+  bash('a1', 'npm test', FAILED)
+  bash('a1', 'npm run check', FAILED)
+  bash('a1', 'npm test 2>&1 | tail -5')
+  bash('a1', 'npm test')
+  bash('a1', 'cd web && npm test')
+  expect(testRow((await ask('a1')).text!)).toBe('npm run check (failed); npm test 2>&1 | … (ok); npm test (ok); npm test (after cd web) (ok)')
+
+  // An edit that follows changes the mark, and a run after it has none.
+  bash('a2', 'npm test')
+  bash('a2', 'npm run check', FAILED)
+  edit('a2', '/src/a.ts')
+  bash('a2', 'npm test')
+  expect(testRow((await ask('a2')).text!)).toBe('npm run check (failed, before the last edit); npm test (ok)')
+})
+
+test('the row of tests shows the last five and counts the rest, and refused calls are not in it', async () => {
+  const { bash, ask } = setup()
+  for (let i = 1; i <= 7; i++) bash('a1', `npm run test:${i}`)
+  bash('a1', 'npm run e2e', DENIED)
+  expect(testRow((await ask('a1')).text!)).toBe(['and 2 earlier', ...[3, 4, 5, 6, 7].map(i => `npm run test:${i} (ok)`)].join('; '))
+
+  bash('a2', 'npm test', DENIED)
+  expect((await ask('a2')).text).not.toContain(TESTS)
+})
+
+test('a test shows that its output went into another program, whose outcome the mark then is', async () => {
+  const { bash, ask } = setup()
+  bash('a1', 'npm test | tail -2')
+  bash('a1', 'cd web && npm run check |& tail -2')
+  bash('a1', 'npm run e2e || true')
+  expect(testRow((await ask('a1')).text!)).toBe('npm test | … (ok); npm run check | … (after cd web) (ok); npm run e2e (ok)')
+
+  // The last run decides.
+  bash('a2', 'npm test | tail -2')
+  bash('a2', 'npm test')
+  expect(testRow((await ask('a2')).text!)).toBe('npm test (ok)')
+})
+
+test('a credential in the row of tests is masked, and one that cannot be is hidden', async () => {
+  const { bash, ask } = setup()
+  bash('a1', 'npm test -- hunter2')
+  expect(testRow((await ask('a1', async text => text.replaceAll('hunter2', '[REDACTED]'))).text!)).toBe('npm test -- [REDACTED] (ok)')
+
+  bash('a2', 'cd /hunter2 && npm test -- hunter2')
+  const hidden = await ask('a2', async text => {
+    if (text.includes('hunter2')) throw new Error('could not be masked')
+    return text
+  })
+  expect(testRow(hidden.text!)).toBe('(hidden: could not be masked) (after cd (hidden: could not be masked)) (ok)')
+})
+
+test('a command counts as a test or a check by the names in its words', () => {
+  for (const [command, text] of [
+    ['npm run test:unit', 'npm run test:unit'],
+    ['npx tsx src/a.test.ts', 'npx tsx src/a.test.ts'],
+    ['./scripts/run-tests.sh', './scripts/run-tests.sh'],
+    ['gh pr checks 12', 'gh pr checks 12'],
+    ['node --test', 'node --test'],
+    ['./test', './test'],
+    ['bundle exec rspec', 'bundle exec rspec'],
+    ['python3 -m pytest -q', 'python3 -m pytest -q'],
+    ['make check', 'make check'],
+    ['npm run validate && bash scripts/verify.sh', 'npm run validate;bash scripts/verify.sh'],
+    ['sudo timeout 60 pytest -q', 'pytest -q'],
+    ['CI=1 npm test 2>&1 | tail -5', 'npm test 2>&1'],
+    ['out=$(npm test); echo "$out"', 'npm test'],
+    ['for f in a b; do npm test -- $f; done', 'npm test -- $f'],
+    ['(cd web && npm run e2e) || { npm run spec; }', 'npm run e2e;npm run spec'],
+    ['case $x in a) npm test;; esac', 'npm test'],
+    ['npm test > out.log', 'npm test > out.log'],
+  ] as const) {
+    expect(testTexts(command).join(';')).toBe(text)
+  }
+})
+
+test('a command that only reads, prints, moves or installs is no test, and an option is no name', () => {
+  const commands = [
+    'cat tests/a.test.ts', 'ls test', 'grep -rn x tests', 'rg x e2e', 'sed -n 1p a.spec.ts', 'awk 1 test.txt', 'head test.log', 'tail -f test.log', 'wc -l tests/a', 'find . -name "*.test.ts"',
+    'git add tests', 'echo run the tests', 'printf check', 'export TEST=1', 'cd tests', 'cp a.test.ts b', 'mv test b', 'rm -rf e2e', 'mkdir -p tests', 'touch tests/a', 'diff a.test.ts b.test.ts',
+    'stat test', 'test -f package.json', '[ -d tests ]', '[[ -f test ]]', 'npm install vitest', 'npm i -D jest', 'npm ci', 'pnpm add -D vitest', 'npm ls jest', 'npm view vitest version', 'yarn why mocha', 'npm uninstall jest', 'pip install pytest',
+    'python3 -m pip install pytest', 'uv add pytest', 'sudo apt-get -y install bats', 'npx playwright install chromium',
+    'prettier --check .', 'tsc --noEmit', 'npm run typecheck', 'node app.js --test-mode', 'npm t',
+    'npm run build > /tmp/test.log 2>&1', 'npm run build | tee /tmp/test.log', 'which jest', 'command -v jest', 'pkill -f vitest', 'chmod +x run-tests.sh', 'for f in tests/*; do ls; done',
+    'TEST_DIR=tests', 'cd ${ROOT}/tests', 'ls src/{test,lib}', 'ls $(pwd) tests', 'files=(a.test.js b.test.js)', 'bash -c "npm test"', 'cat <<EOF\nnpm test\nEOF', 'ls # ; npm test', 'echo "a; npm test"',
+  ]
+  expect(commands.filter(command => testTexts(command).length)).toEqual([])
 })
