@@ -41,6 +41,8 @@ export type Run = {
   git: Found[]
   tests: Map<string, Found & { call: Listed }>
   edited: Set<string>
+  // Files that had uncommitted changes before a call with git reset --hard and none after it.
+  lost: Set<string>
   // Every call but a Bash call, edits included.
   calls: Map<string, number>
   // Among those, how many ended in each way; the commands carry their own outcomes.
@@ -76,8 +78,10 @@ const START = String.raw`(?:[;&|\n\x60]|(?<!=)\(|\)(?<!\([^()\n]*\))|\{(?=\s)|^)
 const COMMAND = String.raw`(?:${QUOTED}|\$\([^()]*\)|\\.|[<>]&|&>|(?<!\s)#|[^;&|\n()\x60"'\\#])*`
 // Quoted texts, escapes and comments come first, so that nothing inside them is found. A command is only looked at, so that those inside it are found too.
 const SCAN = new RegExp(String.raw`${QUOTED}|\\.|(?<!\S)#.*|${START}(?:cd[ \t]+(?<cd>${WORD})|(?=(?<command>${COMMAND})(?<pipe>\|(?!\|))?))`, 'g')
-// The value of an option starts with no dash: two readings of "-c -c -c" would grow without bound, and the engine then finds nothing.
-const GIT = new RegExp(String.raw`^git(?:[ \t]+-(?:(?:[Cc]|-git-dir|-work-tree)[ \t]+(?!-))?${WORD})*[ \t]+(?:stash(?![ \t]+(?:list|show)\b)|reset|restore|checkout|switch|clean|rebase|merge|pull|cherry-pick|revert|am|commit|push|filter-branch|filter-repo|update-ref|worktree[ \t]+remove|tag(?=.*[ \t](?:-d|--delete)\b)|branch(?=.*[ \t](?:-[a-zA-Z]*[dDmMf]|--(?:delete|move|force)\b)))(?![\w-])`)
+// git and its own options, up to the subcommand. The value of an option starts with no dash: two readings of "-c -c -c" would grow without bound, and the engine then finds nothing.
+const GIT_OPTIONS = String.raw`^git(?:[ \t]+-(?:(?:[Cc]|-git-dir|-work-tree)[ \t]+(?!-))?${WORD})*[ \t]+`
+const GIT = new RegExp(String.raw`${GIT_OPTIONS}(?:stash(?![ \t]+(?:list|show)\b)|reset|restore|checkout|switch|clean|rebase|merge|pull|cherry-pick|revert|am|commit|push|filter-branch|filter-repo|update-ref|worktree[ \t]+remove|tag(?=.*[ \t](?:-d|--delete)\b)|branch(?=.*[ \t](?:-[a-zA-Z]*[dDmMf]|--(?:delete|move|force)\b)))(?![\w-])`)
+const HARD_RESET = new RegExp(String.raw`${GIT_OPTIONS}reset(?=.*[ \t]--hard(?![\w-]))`)
 // A test or a check goes by the names in its words. Programs that only read, print, move or handle packages are none.
 const TEST_NAME = /(?<![a-z\d])(?:tests?|pytest|unittest|jest|vitest|mocha|ava|jasmine|karma|cypress|playwright|rspec|phpunit|pest|ctest|nextest|gotestsum|tox|nox|bats|e2e|checks?|verify|validate|specs?)(?![a-z\d])/i
 const NO_TEST = /^(?:\w+=|\[|\{\s|(?:cat|ls|grep|egrep|fgrep|rg|sed|awk|head|tail|less|wc|find|jq|git|echo|printf|tee|export|cd|cp|mv|rm|mkdir|touch|chmod|diff|stat|test|which|type|command|pgrep|pkill|for|case)(?![^\s<>]))/
@@ -107,8 +111,30 @@ export function findCommands(command: string) {
 
 const open = (ledger: Ledger, agentId: string, isWhole: boolean) => {
   let run = ledger.runs.get(agentId)
-  if (!run) ledger.runs.set(agentId, (run = { commands: [], git: [], tests: new Map(), edited: new Set(), calls: new Map(), outcomes: new Map(), isWhole }))
+  if (!run) ledger.runs.set(agentId, (run = { commands: [], git: [], tests: new Map(), edited: new Set(), lost: new Set(), calls: new Map(), outcomes: new Map(), isWhole }))
   return run
+}
+
+// The tracked files with uncommitted changes where the call starts, which for an agent with a worktree of its own is that worktree.
+// Nothing when git cannot tell.
+async function changedFiles($: EngineInterface) {
+  try {
+    // The agent's call waits for this look, and it must take no index lock from a git command that runs at the same time.
+    const { exitCode, stdout } = await $.process.run(['git', '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=no'], { timeoutMs: 10_000 })
+    if (exitCode !== 0) return undefined
+    const entries = stdout.split('\0')
+    const paths: string[] = []
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]
+      if (!entry) continue
+      paths.push(entry.slice(3))
+      // A rename or a copy is followed by the path it came from.
+      if (/[RC]/.test(entry.slice(0, 2))) i++
+    }
+    return paths
+  } catch {
+    return undefined
+  }
 }
 
 // An agent's run begins, so its record misses nothing.
@@ -177,6 +203,7 @@ export function record(ledger: Ledger, asked: ToolCallInput, r: ToolCallResult) 
 const shownCommands = (run: Run) => run.commands.slice(-SHOWN_COMMANDS)
 const shownFiles = (run: Run) => [...run.edited].slice(0, SHOWN_FILES)
 const shownGit = (run: Run) => run.git.slice(-SHOWN_GIT)
+const shownLost = (run: Run) => [...run.lost].slice(0, SHOWN_FILES)
 const shownTests = (run: Run) => [...run.tests.values()].slice(-SHOWN_TESTS)
 const markOf = (call: Listed) => `${LABELS[call.outcome]}${call.isBeforeEdit ? ', before the last edit' : ''}`
 
@@ -195,6 +222,10 @@ export function receipt(run: Run | undefined, { isRepeat, masked }: { isRepeat: 
     if (total) lines.push(`${label}: ${[...(total > shown.length ? [`and ${total - shown.length} earlier`] : []), ...shown].join('; ')}`)
   }
   row('Git commands in this run that can change branches, history or uncommitted work', run.git.length, shownGit(run).map(at))
+  if (run.lost.size) {
+    const more = run.lost.size - SHOWN_FILES
+    lines.push(`Files with uncommitted changes before a call with git reset --hard and none after it: ${shownLost(run).map(path => oneLine(show(path))).join(', ')}${more > 0 ? `, and ${more} more` : ''}`)
+  }
   row('Tests and checks in this run, each with the outcome of its whole call', run.tests.size, shownTests(run).map(t => `${at(t)} (${markOf(t.call)})`))
 
   if (run.commands.length) {
@@ -251,7 +282,7 @@ export async function report(ledger: Ledger, $: EngineInterface, e: AgentReportI
   // Each is masked on its own: a rule that spans lines would take the rows between two texts with it.
   const masked = new Map<string, string>()
   const found = run ? [...shownGit(run), ...shownTests(run)].flatMap(f => (f.cd ? [f.text, f.cd] : [f.text])) : []
-  const texts = run ? [...shownCommands(run).map(c => c.text), ...found, ...shownFiles(run), ...run.calls.keys()] : []
+  const texts = run ? [...shownCommands(run).map(c => c.text), ...found, ...shownFiles(run), ...shownLost(run), ...run.calls.keys()] : []
   await Promise.allSettled(texts.map(async text => masked.set(text, await $.session.redact(text))))
   const text = receipt(run, { isRepeat, masked })
   return { ...r, text: r.text ? `${r.text}\n\n${text}` : text }
@@ -272,8 +303,15 @@ export const register: Register = on => {
   })
 
   on('tool.run', async ($, e, next) => {
+    const isWatched = e.agentId !== undefined && e.tool === 'Bash' && typeof e.command === 'string' && findCommands(e.command).git.some(({ text }) => HARD_RESET.test(text))
+    const before = isWatched ? await changedFiles($) : undefined
     const r = await next(e)
     noteRun(ledger, e, r)
+    const after = before && (await changedFiles($))
+    if (e.agentId && before && after) {
+      const run = open(ledger, e.agentId, ledger.reported.has(e.agentId))
+      for (const path of before) if (!after.includes(path)) run.lost.add(path)
+    }
     return r
   })
 
