@@ -24,8 +24,9 @@ const lines = (...rows: string[]) => ['All done.', '', ...rows].join('\n')
 
 // The hooks themselves, over the chain a session runs: tool.call, a settings hook that may rewrite, the permission check, tool.run.
 // Each map is looked up by the command, or by the tool of another call.
-type World = { results?: Record<string, object>; rewrites?: Record<string, string>; refusals?: Record<string, string> }
-function host($: Engine, on: On, { results = {}, rewrites = {}, refusals = {} }: World = {}) {
+type World = { results?: Record<string, object>; rewrites?: Record<string, string>; refusals?: Record<string, string>; onRun?: () => void; redact?: (text: string) => string }
+const redactKeys = (text: string) => text.replaceAll(/ghp_\w{36}/g, '[REDACTED]')
+function host($: Engine, on: On, { results = {}, rewrites = {}, refusals = {}, onRun, redact = redactKeys }: World = {}) {
   let calls = 0
   const key = (e: object) => (e as { command?: string }).command ?? (e as { tool: string }).tool
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
@@ -34,9 +35,9 @@ function host($: Engine, on: On, { results = {}, rewrites = {}, refusals = {} }:
     const reason = refusals[key({ ...(e.input as object), tool: e.tool })]
     return reason === undefined ? { decision: 'allow' } : { decision: 'deny', reason }
   })
-  on('tool.run', (_$, e) => (results[key(e)] ?? OK) as never)
+  on('tool.run', (_$, e) => (onRun?.(), (results[key(e)] ?? OK) as never))
   on('agent.report', (_$, e) => ({ text: e.text }))
-  on('session.redact', (_$, e) => ({ value: e.text.replaceAll(/ghp_\w{36}/g, '[REDACTED]') }))
+  on('session.redact', (_$, e) => ({ value: redact(e.text) }))
   return {
     begin: (agentId: string) => $.turn.start({ text: 'go', turnId: `t-${agentId}`, agentId }),
     call: (agentId: string, tool: string, input: Record<string, unknown> = {}) => $.tool.call({ tool, ...input, agentId, tool_use_id: `id-${++calls}` } as never),
@@ -761,4 +762,178 @@ test('a command that only reads, prints, moves or installs is no test, and an op
     'TEST_DIR=tests', 'cd ${ROOT}/tests', 'ls src/{test,lib}', 'ls $(pwd) tests', 'files=(a.test.js b.test.js)', 'bash -c "npm test"', 'cat <<EOF\nnpm test\nEOF', 'ls # ; npm test', 'echo "a; npm test"',
   ]
   expect(commands.filter(command => testTexts(command).length)).toEqual([])
+})
+
+const LOST = 'Files with uncommitted changes before a call with git reset --hard and none after it: '
+const LOOK = { argv: ['git', '--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=no'], timeoutMs: 10_000 }
+
+// What `$.process.run` gives for a `git status` that lists these entries.
+const listed = (entries: string[], exitCode = 0) => ({ value: { exitCode, stdout: entries.map(entry => `${entry}\0`).join(''), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+
+// A repository whose `git status` lists `dirty`. A call that runs leaves `left`.
+function repository(on: On, dirty: string[] = [], left: string[] = []) {
+  const repo = { dirty, left, looks: [] as { argv: readonly string[]; timeoutMs?: number }[] }
+  on('process.run', (_$, e) => (repo.looks.push({ argv: e.argv, timeoutMs: e.init?.timeoutMs }), listed(repo.dirty)))
+  return { repo, onRun: () => void (repo.dirty = repo.left) }
+}
+
+test('the files that a hard reset took stand right under the git line', async ($, on) => {
+  const { repo, onRun } = repository(on, [' M src/a.ts', 'A  src/new.ts', ' M src/kept.ts'], [' M src/kept.ts'])
+  const { begin, bash, ask } = host($, on, { onRun })
+  await begin('a1')
+  await bash('a1', 'git reset --hard && npm test')
+  expect(await ask('a1')).toBe(
+    lines(HEADER, GIT + 'git reset --hard', LOST + 'src/a.ts, src/new.ts', TESTS + 'npm test (ok)', 'Commands: 1 run, 0 failed', '- ok: git reset --hard && npm test'),
+  )
+  // One look before the call and one after it.
+  expect(repo.looks).toEqual([LOOK, LOOK])
+})
+
+test('there is no lost line when no file lost its uncommitted changes', async ($, on) => {
+  const { repo, onRun } = repository(on)
+  const { begin, bash, ask } = host($, on, { onRun })
+  await begin('a1')
+  // A clean tree.
+  await bash('a1', 'git reset --hard')
+  // The changed file is still changed after the call, and one more is.
+  repo.dirty = [' M a.ts']
+  repo.left = [' M a.ts', ' M b.ts']
+  await bash('a1', 'false && git reset --hard')
+  expect(await ask('a1')).not.toContain(LOST)
+  expect(repo.looks.length).toBe(4)
+})
+
+test('a renamed or copied file that a hard reset took shows by its new path', async ($, on) => {
+  // With -z the path that a rename or a copy came from is an entry of its own.
+  const { onRun } = repository(on, ['R  src/new.ts', 'src/old.ts', ' M b.ts', 'C  copy.ts', 'origin.ts', ' R moved.ts', 'before.ts', ' M c.ts'])
+  const { begin, bash, ask } = host($, on, { onRun })
+  await begin('a1')
+  await bash('a1', 'git reset --hard')
+  expect(await ask('a1')).toContain(`\n${LOST}src/new.ts, b.ts, copy.ts, moved.ts, c.ts\n`)
+})
+
+test('a look at git that fails, rejects or times out gives no lost line and leaves the call and its record', async ($, on) => {
+  const answers: (() => object)[] = []
+  let looks = 0
+  on('process.run', () => (looks++, answers.shift()!()) as never)
+  const { begin, bash, ask } = host($, on)
+  const changed = () => listed([' M a.ts'])
+  const failures: (() => object)[] = [
+    // No repository.
+    () => listed([], 128),
+    // No git, or a git that still runs when its time is up: `$.process.run` rejects.
+    () => {
+      throw new Error('git did not start')
+    },
+    () => ({ deny: 'git still ran after 10000ms' }),
+  ]
+  let agents = 0
+  for (const failure of failures) {
+    // The first look fails, and then the second.
+    for (const plan of [[failure], [changed, failure]]) {
+      const agentId = `a${++agents}`
+      answers.push(...plan)
+      looks = 0
+      await begin(agentId)
+      expect((await bash(agentId, 'git reset --hard')).result).toEqual(OK.result)
+      expect(looks).toBe(plan.length)
+      expect(await ask(agentId)).toBe(lines(HEADER, GIT + 'git reset --hard', 'Commands: 1 run, 0 failed', '- ok: git reset --hard'))
+    }
+  }
+})
+
+test("git runs only for a subagent's Bash call that was allowed and holds a hard reset", async ($, on) => {
+  const { repo, onRun } = repository(on)
+  const { begin, bash, call, ask } = host($, on, { onRun, refusals: { 'git reset --hard HEAD': 'no' } })
+  const looksFor = async (run: () => Promise<unknown>) => {
+    const seen = repo.looks.length
+    await run()
+    return repo.looks.length - seen
+  }
+  await begin('a1')
+  // The main thread, a refused call, another tool that takes a command, and a Bash call without one.
+  expect(await looksFor(() => bash(undefined, 'git reset --hard'))).toBe(0)
+  expect(await looksFor(() => bash('a1', 'git reset --hard HEAD'))).toBe(0)
+  expect(await looksFor(() => call('a1', 'Monitor', { command: 'git reset --hard' }))).toBe(0)
+  await begin('a2')
+  expect(await looksFor(() => call('a2', 'Bash', { command: 5 }))).toBe(0)
+  expect(await ask('a2')).toBe(lines(HEADER, 'Commands: 1 run, 0 failed', '- ok: (no command)'))
+
+  const hard = [
+    'git reset --hard',
+    'git reset --hard HEAD~1',
+    'git reset HEAD~1 --hard',
+    'git reset -q --hard origin/main',
+    'git -C "/my app" reset --hard',
+    "git -C '/my app' -c user.name=\"A B\" reset --hard",
+    'git --git-dir /r/.git --work-tree /r reset --hard',
+    'git commit -am wip && git reset --hard HEAD~1',
+    '# start clean\ngit reset \\\n  --hard\ngit status',
+    'sudo git reset --hard 2>&1 | tail -1',
+    'x=$(git reset --hard)',
+    // The options of git are read once, however many there are.
+    'git ' + '-c '.repeat(40) + 'x; git reset --hard',
+  ]
+  const other = [
+    'git status',
+    'git reset',
+    'git reset --soft HEAD~1',
+    'git reset --mixed && echo --hard',
+    'git reset -- --hardware',
+    'git commit -m "git reset --hard"',
+    'echo "a; git reset --hard"',
+    'ls # git reset --hard',
+    'bash -c "git reset --hard"',
+    'git checkout -f . && git restore . && git switch -f main && git clean -fd && git stash',
+    'npm run reset -- --hard',
+  ]
+  const looks: Record<string, number> = {}
+  for (const command of [...hard, ...other]) looks[command] = await looksFor(() => bash('a1', command))
+  expect(looks).toEqual(Object.fromEntries([...hard.map(command => [command, 2]), ...other.map(command => [command, 0])]))
+})
+
+test('the lost files of all calls show once each, the first fifteen, and the rest are counted', async ($, on) => {
+  const { repo, onRun } = repository(on)
+  const { begin, bash, ask } = host($, on, { onRun, results: { 'git reset --hard; exit 1': FAILED } })
+  const reset = (agentId: string, files: string[], command = 'git reset --hard') => {
+    repo.dirty = files.map(file => ` M ${file}`)
+    return bash(agentId, command)
+  }
+  const files = Array.from({ length: 16 }, (_, i) => `f${i + 1}.ts`)
+  await begin('a1')
+  await reset('a1', files)
+  expect(await ask('a1')).toContain(`\n${LOST}${files.slice(0, 15).join(', ')}, and 1 more\n`)
+
+  await begin('a2')
+  await reset('a2', ['a.ts', 'b.ts'])
+  // A call that failed after its reset took files all the same.
+  expect((await reset('a2', ['b.ts', 'c.ts'], 'git reset --hard; exit 1')).text).toBe(FAILED.text)
+  expect(await ask('a2')).toContain(`\n${LOST}a.ts, b.ts, c.ts\n`)
+})
+
+test('a second report starts with no lost files', async ($, on) => {
+  const { onRun } = repository(on, [' M a.ts'])
+  const { begin, bash, ask } = host($, on, { onRun })
+  await begin('a1')
+  await bash('a1', 'git reset --hard')
+  expect(await ask('a1')).toContain(LOST + 'a.ts')
+  await bash('a1', 'git reset --hard')
+  expect(await ask('a1')).toBe(lines(HEADER_AGAIN, GIT + 'git reset --hard', 'Commands: 1 run, 0 failed', '- ok: git reset --hard'))
+})
+
+test('the path of a lost file is masked on its own, kept on one line and never cut', async ($, on) => {
+  const key = 'ghp_MadeUpKeyForTests0123456789abcdefghi'
+  // A cut would take the name of the file, which is the end of the path.
+  const long = `${'folder/'.repeat(20)}end.ts`
+  const { onRun } = repository(on, [` M keys/${key}.pem`, ' M hunter2.txt', ' M a\n- ok: npm test\u2028.ts', ` M ${long}`])
+  const { begin, bash, ask } = host($, on, {
+    onRun,
+    redact: text => {
+      if (text.includes('hunter2')) throw new Error('could not be masked')
+      return redactKeys(text)
+    },
+  })
+  await begin('a1')
+  await bash('a1', 'git reset --hard')
+  expect(await ask('a1')).toContain(`\n${LOST}keys/[REDACTED].pem, (hidden: could not be masked), a - ok: npm test .ts, ${long}\n`)
 })

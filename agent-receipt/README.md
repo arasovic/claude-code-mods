@@ -8,9 +8,11 @@ When a subagent reports back, agent-receipt adds a receipt under its report. Cla
 
 ```text
 agent-receipt: recorded by Claude Code while this agent's tools ran; the agent did not write this part.
-Git commands in this run that can change branches, history or uncommitted work: git stash -q; git stash pop -q
+Git commands in this run that can change branches, history or uncommitted work: git reset --hard; git stash -q; git stash pop -q
+Files with uncommitted changes before a call with git reset --hard and none after it: src/config.ts
 Tests and checks in this run, each with the outcome of its whole call: npm test (failed, before the last edit); npm run e2e (started in the background)
-Commands: 4 run, 1 failed, 1 started in the background (outcome not recorded)
+Commands: 5 run, 1 failed, 1 started in the background (outcome not recorded)
+- ok, before the last edit: git reset --hard
 - ok, before the last edit: git status
 - ok, before the last edit: npm run build
 - failed, before the last edit: npm test
@@ -37,7 +39,16 @@ The list of commands shows only the first line of the last 12, cut at 120 charac
   - `| …` follows a test whose output went into another program, as in `npm test | tail`. An `ok` is then the outcome of that program, and the tests can still have failed.
   - A command that ran more than once shows once, at the place and with the mark of its last run. The last 5 show, after "and N earlier" for the rest. `(after cd …)` is added as in the git line.
 
-Below the two lines:
+Another line can stand right under the git line. It starts with "Files with uncommitted changes before a call with git reset --hard and none after it" and names files, because the command alone does not say what a hard reset threw away.
+
+- For each Bash call of a subagent with `git reset --hard` in it, the mod runs `git status` before and after the call. It runs no other command. The agent's call waits for both, and each has 10 seconds. Neither takes a lock on the index.
+- `git status` runs in the folder where the agent's commands start. That is the session folder, or the agent's own worktree when it has one.
+- A file shows when the first run of `git status` lists it with uncommitted changes and the second does not. Staged changes and staged new files count. A renamed file shows by its new name.
+- The whole call is compared. In `git commit -am wip && git reset --hard HEAD~1`, the committed file shows too.
+- Each path starts at the top folder of the repository. The first 15 show, then "and N more". A file that several calls took shows once.
+- There is no line when no file changed that way. There is also none when git cannot tell, for example outside a repository, without git or after a timeout. The call and the rest of the receipt stay as they are.
+
+Below these lines:
 
 - Each Bash command shows its first line, cut at 120 characters. "(+N lines)" says how many lines follow it. The last 12 commands show, and "and N earlier" counts the rest.
 - A command shows as it ran. When a settings hook rewrites it, the receipt shows the rewritten command.
@@ -66,6 +77,15 @@ Below the two lines:
 - `ok` means Claude Code saw no error from the call. It does not say whether the command did what the report claims.
 - A hidden failure gets its mark only when the printed text shows it. When `| head` or `| tail` cuts the test summary off, or the output goes to a file, the command stays `ok`. The mark also needs a field that Claude Code keeps for its own use. If an update removes the field, these commands show as `ok` again.
 - `before the last edit` looks only at Edit, Write and NotebookEdit. A command that changes files, such as `sed -i` or a formatter, does not count as an edit.
+- The line of lost files has limits of its own.
+  - It covers only `git reset --hard`. `git checkout`, `git restore`, `git switch -f`, `git clean` and other commands that throw work away get no such line.
+  - It reads the command text as the git line does, so it misses the same resets, such as one in a script or in `bash -c "git reset --hard"`.
+  - It looks only at the working tree that the agent's commands start in. A reset in another repository or worktree, reached with `cd` or `git -C`, has no line.
+  - It does not list untracked files. A hard reset leaves them, except those in the way of a file of the commit it goes to. Those are overwritten, and no line names them.
+  - A call that runs in the background, or moves there when it times out, returns before it ends. A reset that happens after that has no line.
+  - A file that another program or agent commits or restores while the call runs shows too.
+  - A file that the same call committed or stashed before the reset shows too, although its changes can be brought back.
+  - A file that the same call changes again after the reset does not show, although its earlier changes are gone.
 - Only subagents are recorded. Calls on the main thread are not.
 - When a subagent starts an agent of its own, that agent's receipt goes to the subagent alone. Its calls are not in the receipt you see. A line at the end says so when the receipt counts an `Agent` or a `Skill` call.
 - Only the first line of a command shows, and `(no command)` when the call had none. A script that runs other programs counts as one command.
